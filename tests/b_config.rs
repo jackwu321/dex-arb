@@ -138,6 +138,60 @@ fn test_tradexyz_hedge() {
 }
 
 #[test]
+fn test_xyz_primary_dex() {
+    // Test xyz as primary dex with lighter hedge (valid)
+    let cfg = load(&format!("{MINIMAL}\nentropy:\n  dex: xyz\n"), "ABC", "lighter").expect("loads");
+    assert_eq!(cfg.entropy.hl_dex, "xyz");
+    assert_eq!(cfg.entropy.kind, ConfVenueKind::Hl);
+    assert_eq!(cfg.hedge.kind, ConfVenueKind::Lighter);
+    
+    // Test that io is still the default when dex is omitted
+    let cfg = load(MINIMAL, "ABC", "lighter").expect("loads");
+    assert_eq!(cfg.entropy.hl_dex, "io");
+    
+    // Test explicit io still works
+    let cfg = load(&format!("{MINIMAL}\nentropy:\n  dex: io\n"), "ABC", "lighter").expect("loads");
+    assert_eq!(cfg.entropy.hl_dex, "io");
+}
+
+#[test]
+fn test_self_hedging_rejection() {
+    // Test that xyz primary + xyz hedge is rejected (self-hedging)
+    let err = expect_error(
+        &format!("{MINIMAL}\nentropy:\n  dex: xyz\n"),
+        "entropy and hedge cannot both use the same Hyperliquid dex 'xyz'",
+        "ABC",
+        "tradexyz"
+    );
+    assert!(err.contains("self-hedging on the same venue"));
+    
+    // Test that io primary + io hedge would also be rejected (though not a realistic config)
+    // Note: We don't have a hedge venue that explicitly uses "io", so this is theoretical
+    // The tradexyz hedge uses "xyz", lighter uses a different venue type entirely
+}
+
+#[test]
+fn test_xyz_with_tradexyz_hedge_rejected() {
+    // This is the main validation case: prevent xyz <-> xyz arbitrage on same dex
+    let err = load(&format!("{MINIMAL}\nentropy:\n  dex: xyz\n"), "ABC", "tradexyz");
+    match err {
+        Err(LoadError::Config(e)) => {
+            assert!(e.0.contains("entropy and hedge cannot both use the same Hyperliquid dex 'xyz'"));
+            assert!(e.0.contains("self-hedging"));
+        }
+        _ => panic!("Expected config error for self-hedging, got {:?}", err),
+    }
+}
+
+#[test]
+fn test_io_with_xyz_hedge_valid() {
+    // Test that io primary + xyz hedge is valid (different dexes)
+    let cfg = load(&format!("{MINIMAL}\nentropy:\n  dex: io\n"), "ABC", "tradexyz").expect("loads");
+    assert_eq!(cfg.entropy.hl_dex, "io");
+    assert_eq!(cfg.hedge.hl_dex, "xyz");
+}
+
+#[test]
 fn test_unknown_key_rejected() {
     let e = expect_error(&format!("{MINIMAL}\nthresholdz:\n  x: 1\n"), "unknown config key 'thresholdz'", "ABC", "lighter-rh");
     assert_eq!(
@@ -365,7 +419,14 @@ fn validator_messages() {
         m("sizing: {take_fraction: 0}\n"),
         "sizing.take_fraction must be in (0, 1] \u{2014} taking more than the profitable depth loses money on the tail / 必须在 (0, 1] 之间"
     );
-    assert_eq!(m("entropy: {dex: xyz}\n"), "entropy.dex must be 'io' (EntropyIO) \u{2014} this fork refuses to point the Entropy leg at any other dex");
+    // xyz is now valid for entropy.dex
+    let cfg = load_ok(&format!("{MIN_THR}entropy: {{dex: xyz}}\n"));
+    assert_eq!(cfg.entropy.hl_dex, "xyz");
+    // but invalid dex values are still rejected
+    assert_eq!(
+        m("entropy: {dex: invalid}\n"),
+        "entropy.dex must be 'io' or 'xyz' \u{2014} only EntropyIO and Trade.xyz are supported as primary Hyperliquid dexes"
+    );
     // ints accepted for float keys; NaN passes the band check (PY-QUIRK §8.10)
     let cfg = load_ok("thresholds: {midline_bps: 0, upper_bps: .nan, lower_bps: 3}\n");
     assert!(cfg.upper_bps.is_nan());

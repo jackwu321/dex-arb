@@ -1369,9 +1369,9 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
     }
     // 10. dex
     let entropy_dex = get_s(&raw, "entropy", "dex", "io");
-    if entropy_dex != "io" {
+    if entropy_dex != "io" && entropy_dex != "xyz" {
         return Err(ConfigError(
-            "entropy.dex must be 'io' (EntropyIO) \u{2014} this fork refuses to point the Entropy leg at any other dex".into(),
+            "entropy.dex must be 'io' or 'xyz' \u{2014} only EntropyIO and Trade.xyz are supported as primary Hyperliquid dexes".into(),
         )
         .into());
     }
@@ -1577,6 +1577,20 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
         hl_api_url: HL_API_URL.to_string(),
         hl_ws_url: HL_WS_URL.to_string(),
     };
+    
+    // Validate: prevent self-hedging on the same Hyperliquid dex
+    if cfg.entropy.kind == ConfVenueKind::Hl && cfg.hedge.kind == ConfVenueKind::Hl {
+        if !cfg.entropy.hl_dex.is_empty() && cfg.entropy.hl_dex == cfg.hedge.hl_dex {
+            return Err(ConfigError(
+                format!(
+                    "entropy and hedge cannot both use the same Hyperliquid dex '{}' \u{2014} this would be self-hedging on the same venue",
+                    cfg.entropy.hl_dex
+                )
+            )
+            .into());
+        }
+    }
+    
     Ok(cfg)
 }
 
