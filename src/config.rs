@@ -1196,14 +1196,6 @@ fn get_s(raw: &YamlNode, section: &str, key: &str, default: &str) -> String {
     sect_get(raw, section, key).map_or_else(|| default.to_string(), |n| n.py_str())
 }
 
-/// Python `a or b` on optional env strings ("" is falsy).
-fn or_s(a: Option<String>, b: impl FnOnce() -> Option<String>) -> Option<String> {
-    match a {
-        Some(s) if !s.is_empty() => Some(s),
-        _ => b(),
-    }
-}
-
 /// `load_dotenv(env_file, override=True)` (config.py:437), LIVE only. python-dotenv semantics: a missing
 /// file is silently nothing; unparsable lines are skipped with a warning; values override the process env.
 fn load_dotenv_override(path: &Path) -> Result<(), LoadError> {
@@ -1369,19 +1361,21 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
     }
     // 10. dex
     let entropy_dex = get_s(&raw, "entropy", "dex", "io");
-    if entropy_dex != "io" {
+    if entropy_dex != "io" && entropy_dex != "xyz" {
         return Err(ConfigError(
-            "entropy.dex must be 'io' (EntropyIO) \u{2014} this fork refuses to point the Entropy leg at any other dex".into(),
+            "entropy.dex must be 'io' or 'xyz' \u{2014} only EntropyIO and Trade.xyz are supported as primary Hyperliquid dexes".into(),
         )
         .into());
     }
 
     // 11. Entropy venue
     let entropy_hl_creds = HlCreds { private_key: es("HL_PRIVATE_KEY"), account_address: es("HL_ACCOUNT_ADDRESS") };
+    // Label: "ENTROPY" for io (backward compat), uppercase dex name for others
+    let entropy_label = if entropy_dex == "io" { "ENTROPY".to_string() } else { entropy_dex.to_uppercase() };
     let entropy = VenueConf {
         key: "entropy".into(),
         kind: ConfVenueKind::Hl,
-        label: "ENTROPY".into(),
+        label: entropy_label,
         symbol: symbol.clone(),
         fee_bps: get_f(&raw, "entropy", "taker_fee_bps", 0.9)?,
         cap_usd: get_f(&raw, "entropy", "max_position_usd", 1000.0)?,
@@ -1400,27 +1394,15 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
 
     // 12-13. hedge venue
     let hedge = match hedge_venue {
-        "tradexyz" => VenueConf {
-            key: "hedge".into(),
-            kind: ConfVenueKind::Hl,
-            label: "XYZ".into(),
-            symbol: symbol.clone(),
-            fee_bps: get_f(&raw, "hedge", "taker_fee_bps", 0.9)?,
-            cap_usd: get_f(&raw, "hedge", "max_position_usd", 1000.0)?,
-            orders_per_min: get_i(&raw, "hedge", "max_orders_per_min", 120)?,
-            hl_dex: "xyz".into(),
-            hl_creds: Some(HlCreds {
-                private_key: or_s(es("HL_PRIVATE_KEY_XYZ"), || es("HL_PRIVATE_KEY")),
-                account_address: or_s(es("HL_ACCOUNT_ADDRESS_XYZ"), || es("HL_ACCOUNT_ADDRESS")),
-            }),
-            lighter_profile: None,
-            lighter_creds: None,
-            var_wallet: None,
-            var_ws_port: 8776,
-            var_rest_port: 8777,
-            var_cmd_port: 8778,
-            var_size_decimals: 2,
-            var_max_slippage: 0.001,
+        "tradexyz" => {
+            // DEVIATION: dual-HL (tradexyz hedge) is not ported (share_nonces_with, include_core_equity,
+            // shadow identity injection). Refuse it cleanly here rather than causing nonce collisions
+            // or double-counted margin in LIVE/SHADOW modes. The target use case is <hl_dex> <-> lighter.
+            return Err(ConfigError(
+                "--hedge tradexyz (dual Hyperliquid) is not yet supported \u{2014} \
+                 share_nonces_with, shared margin accounting, and shadow identity injection are not ported. \
+                 Use --hedge lighter or --hedge lighter-rh for cross-venue arbitrage.".into()
+            ).into());
         },
         "variational" => VenueConf {
             key: "hedge".into(),

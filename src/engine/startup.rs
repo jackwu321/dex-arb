@@ -161,7 +161,8 @@ impl Engine {
         }
         log_info!(
             ENGINE,
-            "pair ENTROPY(%s)-%s(%s): midline=%+.2fbps band=[-%.2f, +%.2f] fees=%.2f+%.2f step=%g min_ntl=$%g",
+            "pair %s(%s)-%s(%s): midline=%+.2fbps band=[-%.2f, +%.2f] fees=%.2f+%.2f step=%g min_ntl=$%g",
+            e.name(),
             e.symbol(),
             h.name(),
             h.symbol(),

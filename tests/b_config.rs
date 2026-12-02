@@ -131,10 +131,61 @@ fn test_minimal_defaults() {
 }
 
 #[test]
-fn test_tradexyz_hedge() {
-    let cfg = load(MINIMAL, "ABC", "tradexyz").expect("loads");
-    assert!(cfg.hedge.kind == ConfVenueKind::Hl && cfg.hedge.hl_dex == "xyz");
-    assert_eq!(cfg.hedge.label, "XYZ");
+fn test_tradexyz_hedge_rejected() {
+    // Dual-HL (tradexyz hedge) is not ported: share_nonces_with, include_core_equity, shadow identity
+    let err = load(MINIMAL, "ABC", "tradexyz");
+    match err {
+        Err(LoadError::Config(e)) => {
+            assert!(e.0.contains("--hedge tradexyz"));
+            assert!(e.0.contains("not yet supported"));
+            assert!(e.0.contains("share_nonces_with"));
+        }
+        _ => panic!("Expected config error for tradexyz hedge, got {:?}", err),
+    }
+}
+
+#[test]
+fn test_xyz_primary_dex() {
+    // Test xyz as primary dex with lighter hedge (valid)
+    let cfg = load(&format!("{MINIMAL}\nentropy:\n  dex: xyz\n"), "ABC", "lighter").expect("loads");
+    assert_eq!(cfg.entropy.hl_dex, "xyz");
+    assert_eq!(cfg.entropy.kind, ConfVenueKind::Hl);
+    assert_eq!(cfg.entropy.label, "XYZ"); // xyz -> XYZ label
+    assert_eq!(cfg.hedge.kind, ConfVenueKind::Lighter);
+    
+    // Test that io is still the default when dex is omitted
+    let cfg = load(MINIMAL, "ABC", "lighter").expect("loads");
+    assert_eq!(cfg.entropy.hl_dex, "io");
+    assert_eq!(cfg.entropy.label, "ENTROPY"); // io -> ENTROPY label (backward compat)
+    
+    // Test explicit io still works
+    let cfg = load(&format!("{MINIMAL}\nentropy:\n  dex: io\n"), "ABC", "lighter").expect("loads");
+    assert_eq!(cfg.entropy.hl_dex, "io");
+    assert_eq!(cfg.entropy.label, "ENTROPY");
+}
+
+#[test]
+fn test_dual_hl_rejection() {
+    // Dual-HL is rejected regardless of which dexes are used (share_nonces_with not ported)
+    // Test io primary + tradexyz hedge (would be different dexes but still dual-HL)
+    let err = load(&format!("{MINIMAL}\nentropy:\n  dex: io\n"), "ABC", "tradexyz");
+    match err {
+        Err(LoadError::Config(e)) => {
+            assert!(e.0.contains("--hedge tradexyz"));
+            assert!(e.0.contains("not yet supported"));
+        }
+        _ => panic!("Expected config error for dual-HL, got {:?}", err),
+    }
+    
+    // Test xyz primary + tradexyz hedge (same dex, also dual-HL)
+    let err = load(&format!("{MINIMAL}\nentropy:\n  dex: xyz\n"), "ABC", "tradexyz");
+    match err {
+        Err(LoadError::Config(e)) => {
+            assert!(e.0.contains("--hedge tradexyz"));
+            assert!(e.0.contains("not yet supported"));
+        }
+        _ => panic!("Expected config error for dual-HL, got {:?}", err),
+    }
 }
 
 #[test]
@@ -365,7 +416,14 @@ fn validator_messages() {
         m("sizing: {take_fraction: 0}\n"),
         "sizing.take_fraction must be in (0, 1] \u{2014} taking more than the profitable depth loses money on the tail / 必须在 (0, 1] 之间"
     );
-    assert_eq!(m("entropy: {dex: xyz}\n"), "entropy.dex must be 'io' (EntropyIO) \u{2014} this fork refuses to point the Entropy leg at any other dex");
+    // xyz is now valid for entropy.dex
+    let cfg = load_ok(&format!("{MIN_THR}entropy: {{dex: xyz}}\n"));
+    assert_eq!(cfg.entropy.hl_dex, "xyz");
+    // but invalid dex values are still rejected
+    assert_eq!(
+        m("entropy: {dex: invalid}\n"),
+        "entropy.dex must be 'io' or 'xyz' \u{2014} only EntropyIO and Trade.xyz are supported as primary Hyperliquid dexes"
+    );
     // ints accepted for float keys; NaN passes the band check (PY-QUIRK §8.10)
     let cfg = load_ok("thresholds: {midline_bps: 0, upper_bps: .nan, lower_bps: 3}\n");
     assert!(cfg.upper_bps.is_nan());

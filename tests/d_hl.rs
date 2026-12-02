@@ -1379,3 +1379,78 @@ async fn verify_identity_paths() {
     })
     .await
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn load_market_xyz_dex() {
+    use entropy_arb_rs::venue;
+    run_local(async {
+        logfmt::capture_start();
+        // Test xyz dex: dex_index = 1 (xyz is first after null), asset_id = 110000 + idx
+        let fake = fake_server(Rc::new(|_p, b| match b["type"].as_str() {
+            Some("perpDexs") => Reply::Json(200, json!([null, {"name": "xyz"}, {"name": "io"}])),
+            Some("meta") if b["dex"].as_str() == Some("xyz") => {
+                Reply::Json(200, json!({"universe": [
+                    {"name": "xyz:ABC", "szDecimals": 1, "maxLeverage": 10, "onlyIsolated": true},
+                    {"name": "xyz:TKN", "szDecimals": 2, "maxLeverage": 5}
+                ]}))
+            }
+            Some("clearinghouseState") if b["dex"].as_str() == Some("xyz") => {
+                Reply::Json(200, json!({"assetPositions": [{"position": {"coin": "xyz:TKN", "szi": "1.5"}}]}))
+            }
+            _ => Reply::Json(400, json!({"error": "unexpected"})),
+        }))
+        .await;
+        
+        // Create a venue with hl_dex = "xyz"
+        let conf = VenueConf {
+            key: "entropy".into(),
+            kind: ConfVenueKind::Hl,
+            label: "XYZ".into(),
+            symbol: "TKN".into(),
+            fee_bps: 0.9,
+            cap_usd: 1000.0,
+            orders_per_min: 120,
+            hl_dex: "xyz".into(),
+            hl_creds: Some(HlCreds { private_key: None, account_address: Some("0xaaaa".to_string()) }),
+            lighter_profile: None,
+            lighter_creds: None,
+            var_wallet: None,
+            var_ws_port: 8776,
+            var_rest_port: 8777,
+            var_cmd_port: 8778,
+            var_size_decimals: 2,
+            var_max_slippage: 0.001,
+        };
+        
+        let http = venue::make_http_client().unwrap();
+        let ws_url = fake.base.replacen("http://", "ws://", 1);
+        let v = HlVenue::new(
+            VenueId::Entropy,
+            conf,
+            fake.base.clone(),
+            ws_url,
+            http,
+            5.0,
+            true,
+        );
+        
+        v.load_market().await.unwrap();
+        let mk = v.market().unwrap();
+        
+        // Verify: dex_index = 1 (xyz), idx = 1 (second in universe), asset_id = 110001
+        assert_eq!(mk.coin, "xyz:TKN");
+        assert_eq!(mk.asset_id, 110001);
+        assert_eq!(mk.size_decimals, 2);
+        assert_eq!(mk.min_base, 0.01);
+        assert_eq!(mk.max_leverage, 5);
+        
+        // Verify log shows XYZ label and xyz:TKN coin
+        let lines = captured();
+        assert!(lines.iter().any(|l| l.contains("XYZ") && l.contains("xyz:TKN") && l.contains("asset_id=110001")), "{lines:?}");
+        
+        // Test fetch_position sends correct dex parameter
+        let pos = v.fetch_position().await.unwrap();
+        assert_eq!(pos, 1.5);
+    })
+    .await
+}
