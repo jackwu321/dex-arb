@@ -475,6 +475,66 @@ fn unresolved_entry_is_registered_and_blocks_the_next_tick() {
 }
 
 #[test]
+fn failed_exit_retries_are_throttled_to_exit_retry_sec() {
+    let dir = tmp_dir();
+    let mut cfg = load_cfg(&dir);
+    cfg.lead_lag.exit_retry_sec = 0.5;
+    let (eng, e, h, _paths) = make_engine(&dir, cfg, RunMode::Live);
+    let tc = TestClock::new(1_000_100.0);
+    clock::set_clock(tc.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        set_book(&e.book, 99.9, 100.1);
+        set_book(&h.book, 99.9, 100.1);
+        *h.send_override.borrow_mut() = Some(SendResult {
+            status: "rejected".into(),
+            filled_base: 0.0,
+            avg_px: None,
+            err: None,
+            unresolved: false,
+            coi: None,
+        });
+        eng.ll.borrow_mut().pos = Some(injected_pos(100.0, 1.0, 1_000_090.0, 0.0));
+        eng.ll.borrow_mut().force_flatten = true;
+
+        eng.ll_evaluate().await.expect("first exit attempt");
+        assert_eq!(h.sends.borrow().len(), 1, "the first attempt is never throttled");
+        assert_eq!(
+            eng.ll.borrow().pos.as_ref().expect("still open").exit_attempts,
+            1
+        );
+
+        // Hot book frames inside the retry window must not send (or escalate exit_attempts) again.
+        tc.set_wall(1_000_100.2);
+        eng.ll_evaluate().await.expect("throttled frame");
+        assert_eq!(
+            h.sends.borrow().len(),
+            1,
+            "a hot book must not retry inside exit_retry_sec"
+        );
+        assert_eq!(
+            eng.ll.borrow().pos.as_ref().expect("still open").exit_attempts,
+            1
+        );
+
+        // Once the retry window elapses the next attempt goes out.
+        tc.set_wall(1_000_100.6);
+        eng.ll_evaluate().await.expect("retry after the window");
+        assert_eq!(
+            h.sends.borrow().len(),
+            2,
+            "retries must resume at the exit_retry_sec cadence"
+        );
+    });
+    clock::reset_clock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn reconcile_uses_the_local_position_or_fixed_leader_and_halts_unknown_auto() {
     let dir = tmp_dir();
     let mut cfg = load_cfg(&dir);

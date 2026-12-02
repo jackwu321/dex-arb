@@ -544,6 +544,16 @@ impl Engine {
         };
         let reason = signal::evaluate_exit(cfg, &pos, &m);
         if let Some(reason) = reason {
+            // A failed or partial close retries on the `exit_retry_sec` cadence. Without this guard a hot
+            // book re-enters this branch on every frame, inflating `exit_attempts` (and the exponential
+            // slippage ladder) far faster than intended; the scheduled poke is the retry wake-up.
+            if pos.last_exit_attempt_ts > 0.0
+                && now >= pos.last_exit_attempt_ts
+                && now - pos.last_exit_attempt_ts < cfg.exit_retry_sec
+            {
+                self.schedule_poke(cfg.exit_retry_sec - (now - pos.last_exit_attempt_ts));
+                return Ok(());
+            }
             log_info!(
                 ENGINE,
                 "[LL-EXIT] %s reason=%s mark %.2fbps disloc %.2fbps leader %.2fbps hold %.2fs",
