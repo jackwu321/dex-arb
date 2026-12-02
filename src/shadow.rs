@@ -820,11 +820,13 @@ fn arrow(s: &str, tail: &str) -> Option<(f64, f64, ())> {
 ///   %+.2f (hurdle %+.2f), buy edge %+.2f -> %+.2f (hurdle %+.2f); mid %+.2f (%d min, %gh)`
 /// * `apply_midline` (engine.py:2008-2013, csv loop; not used by the default setup): `[MIDLINE] refreshed %+.1f -> %+.1f
 ///   bps (...)` and `[MIDLINE] drift %+.1f bps: midline %+.1f -> %+.1f (...)`
-/// * startup (engine.py:279-283, before any refresh): `pair ENTROPY(...)-...: midline=%+.2fbps band=...`
+/// * startup (engine.py:279-283, before any refresh): `pair <LABEL>(...)-...: midline=%+.2fbps band=...`
+///   where LABEL is the primary venue's label (ENTROPY for io, XYZ for xyz, etc.)
 ///
 /// `[MIDLINE] seeded ...` and `[MIDLINE] not enough recorded minutes yet, keeping ...` change nothing.
 pub fn parse_midline_msg(msg: &str) -> Option<LiveMidline> {
-    if let Some(rest) = msg.strip_prefix("pair ENTROPY(") {
+    // Parse startup banner: "pair <LABEL>(...): midline=..." where LABEL is any primary venue name
+    if let Some(rest) = msg.strip_prefix("pair ") {
         let i = rest.find(": midline=")?;
         let (v, tail) = lead_num(&rest[i + ": midline=".len()..])?;
         return tail.starts_with("bps").then_some(LiveMidline { bps: v, dual: None, refresh: false });

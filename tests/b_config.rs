@@ -131,10 +131,17 @@ fn test_minimal_defaults() {
 }
 
 #[test]
-fn test_tradexyz_hedge() {
-    let cfg = load(MINIMAL, "ABC", "tradexyz").expect("loads");
-    assert!(cfg.hedge.kind == ConfVenueKind::Hl && cfg.hedge.hl_dex == "xyz");
-    assert_eq!(cfg.hedge.label, "XYZ");
+fn test_tradexyz_hedge_rejected() {
+    // Dual-HL (tradexyz hedge) is not ported: share_nonces_with, include_core_equity, shadow identity
+    let err = load(MINIMAL, "ABC", "tradexyz");
+    match err {
+        Err(LoadError::Config(e)) => {
+            assert!(e.0.contains("--hedge tradexyz"));
+            assert!(e.0.contains("not yet supported"));
+            assert!(e.0.contains("share_nonces_with"));
+        }
+        _ => panic!("Expected config error for tradexyz hedge, got {:?}", err),
+    }
 }
 
 #[test]
@@ -143,52 +150,42 @@ fn test_xyz_primary_dex() {
     let cfg = load(&format!("{MINIMAL}\nentropy:\n  dex: xyz\n"), "ABC", "lighter").expect("loads");
     assert_eq!(cfg.entropy.hl_dex, "xyz");
     assert_eq!(cfg.entropy.kind, ConfVenueKind::Hl);
+    assert_eq!(cfg.entropy.label, "XYZ"); // xyz -> XYZ label
     assert_eq!(cfg.hedge.kind, ConfVenueKind::Lighter);
     
     // Test that io is still the default when dex is omitted
     let cfg = load(MINIMAL, "ABC", "lighter").expect("loads");
     assert_eq!(cfg.entropy.hl_dex, "io");
+    assert_eq!(cfg.entropy.label, "ENTROPY"); // io -> ENTROPY label (backward compat)
     
     // Test explicit io still works
     let cfg = load(&format!("{MINIMAL}\nentropy:\n  dex: io\n"), "ABC", "lighter").expect("loads");
     assert_eq!(cfg.entropy.hl_dex, "io");
+    assert_eq!(cfg.entropy.label, "ENTROPY");
 }
 
 #[test]
-fn test_self_hedging_rejection() {
-    // Test that xyz primary + xyz hedge is rejected (self-hedging)
-    let err = expect_error(
-        &format!("{MINIMAL}\nentropy:\n  dex: xyz\n"),
-        "entropy and hedge cannot both use the same Hyperliquid dex 'xyz'",
-        "ABC",
-        "tradexyz"
-    );
-    assert!(err.contains("self-hedging on the same venue"));
+fn test_dual_hl_rejection() {
+    // Dual-HL is rejected regardless of which dexes are used (share_nonces_with not ported)
+    // Test io primary + tradexyz hedge (would be different dexes but still dual-HL)
+    let err = load(&format!("{MINIMAL}\nentropy:\n  dex: io\n"), "ABC", "tradexyz");
+    match err {
+        Err(LoadError::Config(e)) => {
+            assert!(e.0.contains("--hedge tradexyz"));
+            assert!(e.0.contains("not yet supported"));
+        }
+        _ => panic!("Expected config error for dual-HL, got {:?}", err),
+    }
     
-    // Test that io primary + io hedge would also be rejected (though not a realistic config)
-    // Note: We don't have a hedge venue that explicitly uses "io", so this is theoretical
-    // The tradexyz hedge uses "xyz", lighter uses a different venue type entirely
-}
-
-#[test]
-fn test_xyz_with_tradexyz_hedge_rejected() {
-    // This is the main validation case: prevent xyz <-> xyz arbitrage on same dex
+    // Test xyz primary + tradexyz hedge (same dex, also dual-HL)
     let err = load(&format!("{MINIMAL}\nentropy:\n  dex: xyz\n"), "ABC", "tradexyz");
     match err {
         Err(LoadError::Config(e)) => {
-            assert!(e.0.contains("entropy and hedge cannot both use the same Hyperliquid dex 'xyz'"));
-            assert!(e.0.contains("self-hedging"));
+            assert!(e.0.contains("--hedge tradexyz"));
+            assert!(e.0.contains("not yet supported"));
         }
-        _ => panic!("Expected config error for self-hedging, got {:?}", err),
+        _ => panic!("Expected config error for dual-HL, got {:?}", err),
     }
-}
-
-#[test]
-fn test_io_with_xyz_hedge_valid() {
-    // Test that io primary + xyz hedge is valid (different dexes)
-    let cfg = load(&format!("{MINIMAL}\nentropy:\n  dex: io\n"), "ABC", "tradexyz").expect("loads");
-    assert_eq!(cfg.entropy.hl_dex, "io");
-    assert_eq!(cfg.hedge.hl_dex, "xyz");
 }
 
 #[test]
