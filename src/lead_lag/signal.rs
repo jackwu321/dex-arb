@@ -80,6 +80,10 @@ pub fn evaluate_entry(
     if ctx.leader_retrace_bps > cfg.max_leader_retrace_frac * ctx.leader_delta_bps {
         return EntryOutcome::Skip(SkipReason::LeaderRetrace);
     }
+    if cfg.signal_persist_sec <= 0.0 {
+        // No persistence requirement: fire on the first qualifying evaluation.
+        return EntryOutcome::Go;
+    }
     match armed_since {
         None => EntryOutcome::Arm,
         Some(a) if now - a < cfg.signal_persist_sec => EntryOutcome::Arm,

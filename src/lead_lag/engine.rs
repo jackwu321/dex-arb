@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use crate::clock;
 use crate::config::LeadLagConf;
-use crate::engine::{Engine, PyResult};
+use crate::engine::{scan, Engine, PyResult};
 use crate::logfmt::names::ENGINE;
 use crate::venue::{SendResult, VenueId};
 use crate::{log_critical, log_error, log_info, log_warning};
@@ -15,7 +15,9 @@ use crate::{log_critical, log_error, log_info, log_warning};
 use super::cost::{self, CostParams};
 use super::signal::{self, EntryCtx, EntryOutcome};
 use super::state::{self, ActivePosition, LeadLagState, TradeRow};
-use super::{BookSample, ExitReason, LeadLagPlan, MarkState, PriceSource, SkipReason};
+use super::{
+    BookSample, ExitReason, LeadLagPlan, LeaderMode, MarkState, PriceSource, SkipReason,
+};
 
 impl Engine {
     /// Copy of the lead-lag config (cheap enough per book frame; keeps borrows short).
@@ -63,6 +65,11 @@ impl Engine {
         }
         {
             let mut ll = self.ll.borrow_mut();
+            // The empirical hit-rate model charges the follower's taker fees.
+            ll.estimator.set_fee_bps(
+                self.v(VenueId::Entropy).fee_bps(),
+                self.v(VenueId::Hedge).fee_bps(),
+            );
             ll.pos = restored;
             // Basis seed from the recorded minutes (`premium_mean_bps`), if the file is present.
             if let Some(b) = read_seed_premium(&self.paths.midline_seed_csv) {
@@ -119,42 +126,76 @@ impl Engine {
             )
         };
         if halted {
+            self.ll.borrow_mut().armed = None;
             self.ll_skiplog("entry", SkipReason::Halted);
             return Ok(());
         }
         if cooldown || blocked {
+            // Any early skip must clear a stale arm timestamp, otherwise an old armed_since can satisfy
+            // the persistence window on the next eligible tick without a continuous signal.
+            self.ll.borrow_mut().armed = None;
             self.ll_skiplog("entry", SkipReason::Cooldown);
-            if cfg.signal_persist_sec > 0.0 {
-                self.schedule_poke(cfg.signal_persist_sec);
+            // Poll at the end of the cooldown, not every signal_persist_sec for up to loss_cooldown_sec.
+            let until = {
+                let ll = self.ll.borrow();
+                ll.cooldown_until.max(ll.post_trade_until)
+            };
+            if until > now {
+                self.schedule_poke((until - now).max(0.1));
             }
             return Ok(());
         }
-        // Engine-wide safety gates shared with the legacy engine.
-        {
+        // Engine-wide safety gates shared with the legacy engine. Drop the `st` borrow before logging:
+        // `skiplog` itself takes `st`.
+        let (venue_down, unknown_outcome) = {
             let st = self.st.borrow();
-            if st.venue_down.iter().any(|d| d.is_some()) {
-                self.ll_skiplog("entry", SkipReason::VenueDown);
-                return Ok(());
-            }
-            if st.unresolved_ts.iter().any(|t| t.is_some())
-                || st.reconcile_pending.iter().any(|p| p.is_some())
-            {
-                self.ll_skiplog("entry", SkipReason::UnknownOutcome);
+            (
+                st.venue_down.iter().any(|d| d.is_some()),
+                st.unresolved_ts.iter().any(|t| t.is_some())
+                    || st.reconcile_pending.iter().any(|p| p.is_some()),
+            )
+        };
+        if venue_down {
+            self.ll.borrow_mut().armed = None;
+            self.ll_skiplog("entry", SkipReason::VenueDown);
+            return Ok(());
+        }
+        if unknown_outcome {
+            self.ll.borrow_mut().armed = None;
+            self.ll_skiplog("entry", SkipReason::UnknownOutcome);
+            return Ok(());
+        }
+        // Design §4.3 gates: US open/close windows and the venue's own readiness.
+        {
+            let (no_open, no_trade) = {
+                let st = self.st.borrow();
+                (st.no_open_windows.clone(), st.no_trade_windows.clone())
+            };
+            if scan::in_no_open_window(now, &no_trade) || scan::in_no_open_window(now, &no_open) {
+                self.ll.borrow_mut().armed = None;
+                self.ll_skiplog("entry", SkipReason::Window);
                 return Ok(());
             }
         }
         let (leader, snap) = {
             let mut ll = self.ll.borrow_mut();
-            ll.estimator.refresh(&cfg, now);
+            // Throttled: a full refresh is O(grid x samples) and used to run on every entry evaluation.
+            ll.estimator.maybe_refresh(&cfg, now);
             let prev = ll.estimator.stats.leader;
             let chosen = ll.estimator.choose_leader(&cfg, prev);
             (chosen, ll.estimator.stats)
         };
         let Some(leader) = leader else {
+            self.ll.borrow_mut().armed = None;
             self.ll_skiplog("entry", SkipReason::NoLeader);
             return Ok(());
         };
         let follower = self.ll_leader_follower(leader);
+        if !self.v(follower).ready_to_trade() {
+            self.ll.borrow_mut().armed = None;
+            self.ll_skiplog("entry", SkipReason::VenueDown);
+            return Ok(());
+        }
         let source = PriceSource::parse(&cfg.price_source);
         let now_imp = now - cfg.impulse_window_sec;
 
@@ -166,14 +207,17 @@ impl Engine {
             )
         };
         let (Some(leader_px), Some(leader_prev)) = (leader_px, leader_prev) else {
+            self.ll.borrow_mut().armed = None;
             self.ll_skiplog("entry", SkipReason::NoImpulse);
             return Ok(());
         };
         if !(leader_prev > 0.0) {
+            self.ll.borrow_mut().armed = None;
             return Ok(());
         }
         let raw_delta = (leader_px / leader_prev - 1.0) * 1e4;
         if raw_delta == 0.0 {
+            self.ll.borrow_mut().armed = None;
             self.ll_skiplog("entry", SkipReason::NoImpulse);
             return Ok(());
         }
@@ -191,10 +235,12 @@ impl Engine {
             )
         };
         let (Some(follower_now), Some(follower_prev)) = (follower_now, follower_prev) else {
+            self.ll.borrow_mut().armed = None;
             self.ll_skiplog("entry", SkipReason::NoImpulse);
             return Ok(());
         };
         if !(follower_prev > 0.0) {
+            self.ll.borrow_mut().armed = None;
             return Ok(());
         }
         let follower_delta = (follower_now / follower_prev - 1.0) * 1e4 * side as f64;
@@ -213,13 +259,15 @@ impl Engine {
             ll.estimator.disloc_bps(leader, side)
         };
         let Some(disloc) = disloc else {
+            self.ll.borrow_mut().armed = None;
             self.ll_skiplog("entry", SkipReason::LowDislocation);
             return Ok(());
         };
-        let vol_lead = {
-            let ll = self.ll.borrow();
-            ll.estimator
-                .vol_bps(leader, source, cfg.impulse_window_sec, cfg.grid_ms)
+        // Background volatility from the full stats window (NOT a std over the last impulse window:
+        // that makes a single jump's Z-score identically 1.0, see `estimator::vol_scaled`).
+        let vol_lead = match leader {
+            VenueId::Entropy => snap.vol_entropy_bps,
+            VenueId::Hedge => snap.vol_hedge_bps,
         };
         let empirical_ok = if cfg.require_empirical_edge {
             let ll = self.ll.borrow();
@@ -289,7 +337,9 @@ impl Engine {
                 if armed_since.is_none() {
                     self.ll.borrow_mut().armed = Some((now, side));
                 }
-                self.schedule_poke(cfg.signal_persist_sec.max(0.02));
+                // Wake when the persistence window is satisfied, not a fixed 20 ms poll.
+                let elapsed = armed_since.map(|a| now - a).unwrap_or(0.0);
+                self.schedule_poke((cfg.signal_persist_sec - elapsed).max(0.01));
                 return Ok(());
             }
             EntryOutcome::Go => {
@@ -384,7 +434,7 @@ impl Engine {
             self.ll_skiplog("entry", SkipReason::RiskGate);
             return Ok(());
         }
-        self.ll_execute_entry(&cfg, leader, follower, side, &plan, now)
+        self.ll_execute_entry(&cfg, leader, follower, side, &plan, leader_delta, disloc, now)
             .await
     }
 
@@ -461,13 +511,15 @@ impl Engine {
             if let Some(p) = ll.pos.as_mut() {
                 p.leader_peak_mid = peak;
                 p.peak_mark_net_bps = peak_mark;
-                p.last_exit_attempt_ts = now;
+                // `last_exit_attempt_ts` is only updated when an order is actually attempted.
             }
             // Track the unrealized PnL for the daily kill switch (realized + unrealized).
             let unreal = pos.qty * pos.entry_px * mark_net / 1e4;
             ll.daily_unrealized_pnl = unreal;
             if ll.daily_realized_pnl + unreal <= -cfg.daily_loss_stop_usd {
                 ll.halted = true;
+                // Keep flattening even if the mark bounces back above the stop while retrying.
+                ll.force_flatten = true;
                 (ll.force_flatten, true)
             } else {
                 (ll.force_flatten, false)
@@ -498,8 +550,17 @@ impl Engine {
                 m.hold_sec
             );
             self.ll_execute_exit(cfg, reason, now).await?;
-        } else if pos.exit_attempts > 0 {
-            self.schedule_poke(cfg.exit_retry_sec.max(0.02));
+        } else {
+            // A quiet book must still wake the exit checks: otherwise LeaderStale / TimeoutExit are only
+            // observed on the next unrelated book frame (which may never come while the leader is dark).
+            let hold_left =
+                signal::effective_max_hold_sec(cfg, pos.tau_at_entry_sec) - m.hold_sec;
+            let mut delay = cfg.exit_retry_sec.max(0.1).min(hold_left.max(0.01));
+            if leader_seen_sec.is_finite() {
+                let stale_left = cfg.leader_stale_exit_sec - leader_seen_sec;
+                delay = delay.min(stale_left.max(0.01));
+            }
+            self.schedule_poke(delay);
         }
         Ok(())
     }
@@ -526,6 +587,8 @@ impl Engine {
         follower: VenueId,
         side: i32,
         plan: &LeadLagPlan,
+        leader_move_bps: f64,
+        disloc_bps: f64,
         now: f64,
     ) -> PyResult<()> {
         let venue = Rc::clone(self.v(follower));
@@ -553,21 +616,33 @@ impl Engine {
             }
         };
         drop(guard);
+        // An UNKNOWN outcome must be registered: the entry gate blocks on `unresolved_ts`, and the
+        // reconcile loop must compare the chain instead of the next tick opening a second position.
+        if info.unresolved {
+            self.mark_unresolved(follower, &info, is_buy);
+            self.reconcile_evt.set();
+        }
+        if info.is_rate_limited_or_stream_down() {
+            self.mark_limited(follower, None, "rate limited");
+        }
         if info.err.is_some() || info.unresolved || info.filled_base <= 0.0 {
-            if info.is_rate_limited_or_stream_down() {
-                self.mark_limited(follower, None, "rate limited");
-            }
             log_warning!(
                 ENGINE,
-                "[LL-OPEN] %s %s rejected: status=%s err=%s",
+                "[LL-OPEN] %s %s status=%s err=%s filled=%.6g unresolved=%s",
                 venue.name(),
                 if is_buy { "BUY" } else { "SELL" },
                 info.status.as_str(),
-                info.err.clone().unwrap_or_else(|| "-".to_string())
+                info.err.clone().unwrap_or_else(|| "-".to_string()),
+                info.filled_base,
+                info.unresolved
             );
+        }
+        if info.filled_base <= 0.0 {
             self.ll_skiplog("entry", SkipReason::SendFailed);
             return Ok(());
         }
+        // A partial fill with an error/unresolved flag is still a real fill: book it (reconcile will
+        // repair the remainder) instead of silently dropping exposure.
         let fill = info.filled_base;
         let px = info.avg_px.unwrap_or(plan.limit_px);
         if !(px > 0.0) {
@@ -623,6 +698,13 @@ impl Engine {
             exit_attempts: 0,
             last_exit_attempt_ts: 0.0,
             tau_at_entry_sec: tau,
+            realized_net_usd: 0.0,
+            realized_fee_usd: 0.0,
+            entry_leader_move_bps: leader_move_bps,
+            entry_disloc_bps: disloc_bps,
+            entry_beta: beta,
+            entry_exp_net_bps: plan.cost.net_bps,
+            entry_book_rt_cost_bps: plan.cost.book_rt_cost_bps,
         };
         {
             let mut ll = self.ll.borrow_mut();
@@ -659,7 +741,7 @@ impl Engine {
             return Ok(());
         };
         if pos.qty <= 0.0 {
-            self.ll_clear_position(cfg, reason, pos, now, 0.0, 0.0, 0.0);
+            self.ll_clear_position(cfg, pos, now);
             return Ok(());
         }
         let venue = Rc::clone(self.v(pos.follower));
@@ -712,6 +794,19 @@ impl Engine {
             }
         };
         drop(guard);
+        {
+            // Only a real send attempt updates this timestamp (not every passive evaluation).
+            let mut ll = self.ll.borrow_mut();
+            if let Some(p) = ll.pos.as_mut() {
+                p.last_exit_attempt_ts = now;
+            }
+        }
+        if info.unresolved {
+            // The close may have partially executed: block entries and let the reconcile loop observe
+            // the chain instead of repeatedly sending against an unknown position.
+            self.mark_unresolved(pos.follower, &info, is_buy);
+            self.reconcile_evt.set();
+        }
         if info.filled_base <= 0.0 {
             if info.is_rate_limited_or_stream_down() {
                 self.mark_limited(pos.follower, None, "rate limited");
@@ -745,18 +840,35 @@ impl Engine {
         }
         self.snap_position(pos.follower);
         let gross = pos.side as f64 * (px - pos.entry_px) * fill;
-        let fee_usd = (pos.entry_px + px) * fill * fee / 1e4;
+        // Entry leg at the fee actually paid on entry, exit leg at the current taker fee. (The old
+        // `(entry_px + px) * fee` charged the exit rate on both legs.)
+        let fee_usd = (pos.entry_px * pos.entry_fee_bps + px * fee) * fill / 1e4;
         let net = gross - fee_usd;
         let remaining = pos.qty - fill;
-        let mut ll = self.ll.borrow_mut();
-        ll.daily_realized_pnl += net;
-        ll.fees_usd += fee_usd;
-        ll.daily_unrealized_pnl = 0.0;
-        if remaining <= self.st.borrow().min_base.max(1e-9) {
-            ll.record_close(cfg, net, fee_usd, now);
+        let dust = self.v(pos.follower).min_base().max(1e-9);
+        let full = remaining < dust;
+        let total_net = pos.realized_net_usd + net;
+        let total_fee = pos.realized_fee_usd + fee_usd;
+        {
+            let mut ll = self.ll.borrow_mut();
+            // Book the fill exactly once. `record_close` only handles the verdict/cooldowns and takes
+            // the cumulative round-trip net, so daily PnL and fees are not double counted.
+            ll.add_fill_realized(net, fee_usd);
+            if full {
+                ll.daily_unrealized_pnl = 0.0;
+                ll.record_close(cfg, total_net, now);
+                ll.pos = None;
+            } else if let Some(p) = ll.pos.as_mut() {
+                // Partial close: keep the remainder, accumulate its cost basis, and leave the
+                // unrealized mark alone (the position is still open).
+                p.qty = remaining;
+                p.realized_net_usd = total_net;
+                p.realized_fee_usd = total_fee;
+                p.exit_attempts += 1;
+                p.last_exit_attempt_ts = now;
+            }
         }
-        drop(ll);
-        let mut row = TradeRow {
+        let row = TradeRow {
             ts: now,
             pos_id: pos.id,
             leader: pos.leader.key().to_string(),
@@ -767,11 +879,11 @@ impl Engine {
             entry_px: pos.entry_px,
             exit_px: px,
             hold_sec: (now - pos.entry_ts).max(0.0),
-            leader_move_bps: 0.0,
-            disloc_at_entry_bps: pos.basis_at_entry_bps,
-            est_beta: self.ll.borrow().estimator.stats.beta,
-            exp_net_bps: 0.0,
-            book_rt_cost_bps: 0.0,
+            leader_move_bps: pos.entry_leader_move_bps,
+            disloc_at_entry_bps: pos.entry_disloc_bps,
+            est_beta: pos.entry_beta,
+            exp_net_bps: pos.entry_exp_net_bps,
+            book_rt_cost_bps: pos.entry_book_rt_cost_bps,
             entry_fee_bps: pos.entry_fee_bps,
             exit_fee_bps: fee,
             gross_pnl_usd: gross,
@@ -786,18 +898,7 @@ impl Engine {
             book_update_ts: self.ll.borrow().last_book_ts,
             decided_ts: now,
         };
-        row.exp_net_bps = row.net_pnl_bps;
         state::append_trade(&self.paths.ll_trades_csv, &row);
-        {
-            let mut ll = self.ll.borrow_mut();
-            if remaining <= self.st.borrow().min_base.max(1e-9) {
-                ll.pos = None;
-            } else if let Some(p) = ll.pos.as_mut() {
-                p.qty = remaining;
-                p.exit_attempts += 1;
-                p.last_exit_attempt_ts = now;
-            }
-        }
         self.ll.borrow().save(&self.paths.ll_state_json);
         log_info!(
             ENGINE,
@@ -811,7 +912,7 @@ impl Engine {
             row.net_pnl_bps,
             remaining.max(0.0)
         );
-        if remaining > 0.0 {
+        if self.ll.borrow().pos.is_some() {
             self.schedule_poke(cfg.exit_retry_sec);
         } else {
             self.schedule_poke(cfg.post_trade_cooldown_sec.max(0.05));
@@ -839,27 +940,15 @@ impl Engine {
         self.schedule_poke(cfg.exit_retry_sec.max(0.02));
     }
 
-    fn ll_clear_position(
-        &self,
-        cfg: &LeadLagConf,
-        reason: ExitReason,
-        pos: ActivePosition,
-        now: f64,
-        gross: f64,
-        fee: f64,
-        px: f64,
-    ) {
-        let net = gross - fee;
+    fn ll_clear_position(&self, cfg: &LeadLagConf, pos: ActivePosition, now: f64) {
         {
             let mut ll = self.ll.borrow_mut();
             ll.pos = None;
             ll.force_flatten = false;
             ll.daily_unrealized_pnl = 0.0;
-            ll.record_close(cfg, net, fee, now);
+            // All fills of this position were already booked; only the round-trip verdict remains.
+            ll.record_close(cfg, pos.realized_net_usd, now);
         }
-        let _ = reason;
-        let _ = px;
-        let _ = pos;
         self.ll.borrow().save(&self.paths.ll_state_json);
     }
 
@@ -872,17 +961,39 @@ impl Engine {
         }
         let now = clock::now();
         let tol = self.cfg.borrow().net_tolerance_base;
-        let (leader, has_pos, pos_follower, pos_side, pos_qty) = {
+        let (pos_leader, has_pos, pos_follower, pos_side, pos_qty) = {
             let ll = self.ll.borrow();
             (
-                ll.estimator.stats.leader,
+                ll.pos.as_ref().map(|p| p.leader),
                 ll.pos.is_some(),
                 ll.pos.as_ref().map(|p| p.follower),
                 ll.pos.as_ref().map(|p| p.side).unwrap_or(0),
                 ll.pos.as_ref().map(|p| p.qty).unwrap_or(0.0),
             )
         };
-        let Some(leader) = leader else { return };
+        // Hold a local position's roles exactly. Without one, fall back to the configured fixed mode;
+        // the old `estimator.stats.leader` was None during startup (before market data) and in Auto
+        // while the leader flipped, so orphan chain positions and stale `ll-state` positions went
+        // undetected. In Auto with no decided leader we cannot attribute the chain: halt loudly.
+        let leader = match pos_leader {
+            Some(l) => l,
+            None => match LeaderMode::parse(&cfg.leader_mode) {
+                LeaderMode::Entropy => VenueId::Entropy,
+                LeaderMode::Hedge => VenueId::Hedge,
+                LeaderMode::Auto => {
+                    if chain.abs() > tol {
+                        log_critical!(
+                            ENGINE,
+                            "[LL] chain position %.6g on %s cannot be attributed (Auto leader undetermined) — trading halted",
+                            chain,
+                            self.ll_venue_name(venue)
+                        );
+                        self.ll.borrow_mut().halted = true;
+                    }
+                    return;
+                }
+            },
+        };
         let follower = leader.other();
         if venue == leader && chain.abs() > tol {
             log_critical!(
@@ -966,6 +1077,13 @@ impl Engine {
                 exit_attempts: 0,
                 last_exit_attempt_ts: 0.0,
                 tau_at_entry_sec: 0.0,
+                realized_net_usd: 0.0,
+                realized_fee_usd: 0.0,
+                entry_leader_move_bps: 0.0,
+                entry_disloc_bps: 0.0,
+                entry_beta: 0.0,
+                entry_exp_net_bps: 0.0,
+                entry_book_rt_cost_bps: 0.0,
             });
             ll.force_flatten = true;
             id

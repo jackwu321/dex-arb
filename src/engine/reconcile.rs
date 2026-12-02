@@ -24,16 +24,20 @@ impl Engine {
     /// for DOWN venues, concurrent `_reconcile_venue`s (Entropy, Hedge order), first error re-raised,
     /// then `_maybe_hedge()` when `hedge`. Returns early WITHOUT hedging when no venue qualifies.
     pub async fn reconcile_positions(self: &Rc<Self>, hedge: bool, strict: bool) -> PyResult<()> {
-        if self.mode.is_shadow() && !strict {
+        if self.mode.is_shadow() {
             if self.cfg.borrow().lead_lag.enabled {
-                // Lead-lag runs standalone in --shadow: the mirror must not overwrite simulated
-                // positions with the live bot's (chain) account state.
+                // Lead-lag runs standalone in --shadow: the mirror/startup reconcile must not copy the
+                // live bot's (chain) account state into the simulated positions. This includes the
+                // STRICT startup pass, which otherwise bypasses the non-strict guard below and leaves
+                // `st.v[i].position` non-zero, pinning the shadow's headroom shut.
                 return Ok(());
             }
-            // DEVIATION: DESIGN §12.22 — the shadow's simulated positions are not on the exchange, so a
-            // chain/local comparison would adopt the live bot's positions piecemeal (HL at once, Lighter
-            // after the 90 s window) and hedge the difference. SHADOW runs the mirror sync instead.
-            return self.shadow_reconcile_pass(hedge).await;
+            if !strict {
+                // DEVIATION: DESIGN §12.22 — the shadow's simulated positions are not on the exchange, so a
+                // chain/local comparison would adopt the live bot's positions piecemeal (HL at once, Lighter
+                // after the 90 s window) and hedge the difference. SHADOW runs the mirror sync instead.
+                return self.shadow_reconcile_pass(hedge).await;
+            }
         }
         let vs = self.reconcile_targets(clock::now());
         if vs.is_empty() {

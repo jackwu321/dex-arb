@@ -68,6 +68,8 @@ impl Default for EstimatorSnapshot {
 #[derive(Debug, Clone, Copy)]
 struct Probe {
     t0: f64,
+    /// which venue is being treated as the leader for this probe
+    leader: VenueId,
     dir: i32,
     disloc_bps: f64,
     follower: VenueId,
@@ -78,6 +80,8 @@ struct Probe {
 
 #[derive(Debug, Clone, Copy)]
 struct Event {
+    /// the direction (leader) this settled event belongs to; Auto mode keeps the two sets separate
+    leader: VenueId,
     beta: f64,
     hit: bool,
     tau: f64,
@@ -96,11 +100,22 @@ pub struct LeadLagEstimator {
     probes: VecDeque<Probe>,
     events: VecDeque<Event>,
     last_probe_ts: f64,
+    /// taker fee bps `[entropy, hedge]`, injected by the engine (0.0 in unit tests)
+    fee_bps: [f64; 2],
 }
 
 impl LeadLagEstimator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Inject the follower taker fees used by the empirical hit-rate cost model.
+    pub fn set_fee_bps(&mut self, entropy: f64, hedge: f64) {
+        self.fee_bps = [entropy, hedge];
+    }
+
+    fn fee_bps(&self, v: VenueId) -> f64 {
+        self.fee_bps[v.idx()]
     }
 
     fn samples(&self, v: VenueId) -> &VecDeque<BookSample> {
@@ -122,7 +137,9 @@ impl LeadLagEstimator {
         self.samples(v).back().copied()
     }
 
-    /// Newest sample at or before `ts` (fallback: the oldest sample, so a short history still answers).
+    /// Newest sample at or before `ts`; `None` before the venue's history starts. The old fallback to the
+    /// oldest sample back-filled pre-history grid points with a constant price, which fast-forwarded the
+    /// warm-up gate and injected fake zero returns into the CCF/volatility estimates.
     pub fn price_at(&self, v: VenueId, ts: f64, source: PriceSource) -> Option<f64> {
         let q = self.samples(v);
         for s in q.iter().rev() {
@@ -130,7 +147,7 @@ impl LeadLagEstimator {
                 return Some(s.px(source));
             }
         }
-        q.front().map(|s| s.px(source))
+        None
     }
 
     /// Newest sample in `[from, to]` — used for the leader extreme/retrace filter.
@@ -180,8 +197,20 @@ impl LeadLagEstimator {
         if sample.ts - self.last_refresh >= cfg.stats_refresh_sec {
             self.refresh(cfg, sample.ts);
         }
-        self.update_probes(sample.ts, cfg, source);
+        let settled = self.update_probes(sample.ts, cfg, source);
+        if settled {
+            // Do not wait for the next periodic refresh: a settled event can flip the empirical gates.
+            self.refresh_empirical(cfg);
+        }
         self.register_probe(sample.ts, cfg, source);
+    }
+
+    /// Recompute the stats only when the refresh cadence has elapsed (the entry path used to call
+    /// `refresh` on every book frame, which is O(grid x samples) and starves the single-thread runtime).
+    pub fn maybe_refresh(&mut self, cfg: &LeadLagConf, now: f64) {
+        if self.last_refresh <= 0.0 || now - self.last_refresh >= cfg.stats_refresh_sec {
+            self.refresh(cfg, now);
+        }
     }
 
     /// Recompute the structural basis. 1 Hz sampling of `(E/H - 1) * 1e4` (mid, like the recorder).
@@ -266,13 +295,9 @@ impl LeadLagEstimator {
             self.stats.grid_samples = 0;
             return;
         }
-        let mut pe = Vec::with_capacity(n);
-        let mut ph = Vec::with_capacity(n);
-        for k in 0..n {
-            let t = start + k as f64 * dt;
-            pe.push(self.price_at(VenueId::Entropy, t, source));
-            ph.push(self.price_at(VenueId::Hedge, t, source));
-        }
+        // One forward pass per venue (O(n + len)) instead of a linear backward scan per grid point.
+        let pe = grid_prices(&self.entropy, source, start, dt, n);
+        let ph = grid_prices(&self.hedge, source, start, dt, n);
         // Forward-fill; require both venues to have started.
         let first = pe
             .iter()
@@ -344,9 +369,27 @@ impl LeadLagEstimator {
         self.refresh_empirical(cfg);
     }
 
-    /// Shrunk empirical beta / hit rate / lag from settled impulse events.
+    /// The direction whose empirical sample set is currently relevant: the decided leader when there is
+    /// one, otherwise the LLR-dominant direction (so a direction that failed the empirical gate can still
+    /// accumulate fresh probes and recover instead of dead-locking with `stats.leader == None`).
+    fn empirical_direction(&self) -> VenueId {
+        self.stats.leader.unwrap_or(if self.stats.llr_eh >= self.stats.llr_he {
+            VenueId::Entropy
+        } else {
+            VenueId::Hedge
+        })
+    }
+
+    /// Shrunk empirical beta / hit rate / lag from settled impulse events of ONE direction only.
     fn refresh_empirical(&mut self, cfg: &LeadLagConf) {
-        let n = self.events.len();
+        let dir = self.empirical_direction();
+        let samples: Vec<Event> = self
+            .events
+            .iter()
+            .filter(|e| e.leader == dir)
+            .copied()
+            .collect();
+        let n = samples.len();
         self.stats.impulse_samples = n;
         if n == 0 {
             self.stats.beta = cfg.prior_beta;
@@ -354,7 +397,7 @@ impl LeadLagEstimator {
             self.stats.tau_lag_sec = 0.0;
             return;
         }
-        let mut betas: Vec<f64> = self.events.iter().map(|e| e.beta).collect();
+        let mut betas: Vec<f64> = samples.iter().map(|e| e.beta).collect();
         betas.sort_by(f64::total_cmp);
         let med = if n % 2 == 1 {
             betas[n / 2]
@@ -365,14 +408,10 @@ impl LeadLagEstimator {
         let w = (n as f64 / cfg.min_impulse_samples.max(1) as f64).min(1.0);
         self.stats.beta = w * emp + (1.0 - w) * cfg.prior_beta;
         self.stats.beta = self.stats.beta.clamp(0.0, cfg.beta_cap);
-        let hits = self.events.iter().filter(|e| e.hit).count() as f64;
+        let hits = samples.iter().filter(|e| e.hit).count() as f64;
         self.stats.hit_rate = hits / n as f64;
-        let mut taus: Vec<f64> = self
-            .events
-            .iter()
-            .filter(|e| e.hit)
-            .map(|e| e.tau)
-            .collect();
+        let mut taus: Vec<f64> = samples.iter().filter(|e| e.hit).map(|e| e.tau).collect();
+        self.stats.tau_lag_sec = 0.0;
         if !taus.is_empty() {
             taus.sort_by(f64::total_cmp);
             let m = taus.len();
@@ -384,12 +423,15 @@ impl LeadLagEstimator {
         }
     }
 
-    /// Register a new impulse probe when the (current) leader moved enough with a residual dislocation.
+    /// Register a new impulse probe when the relevant leader moved enough with a residual dislocation.
+    /// The direction is chosen independently of `stats.leader`: if it depended on the empirical gate,
+    /// a beta/hit-rate failure would set the leader to `None` and permanently stop the probes.
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN reference price must not register a probe
     fn register_probe(&mut self, now: f64, cfg: &LeadLagConf, source: PriceSource) {
-        let Some(leader) = self.stats.leader else {
+        if !self.warm(cfg) {
             return;
-        };
+        }
+        let leader = self.empirical_direction();
         let follower = leader.other();
         if now - self.last_probe_ts < (cfg.empirical_horizon_sec * 0.25).max(0.2) {
             return;
@@ -423,10 +465,14 @@ impl LeadLagEstimator {
         let Some(fs) = self.latest(follower) else {
             return;
         };
-        let cost_bps = fs.spread_bps() + cfg.latency_slip_buffer_bps;
+        // Round trip on the follower: one spread cross + BOTH taker fees (the old model omitted the fees
+        // and over-estimated the hit rate, notably on the higher-fee HL side).
+        let cost_bps =
+            fs.spread_bps() + cfg.latency_slip_buffer_bps + 2.0 * self.fee_bps(follower);
         self.last_probe_ts = now;
         self.probes.push_back(Probe {
             t0: now,
+            leader,
             dir,
             disloc_bps: disloc.max(1.0),
             follower,
@@ -437,7 +483,8 @@ impl LeadLagEstimator {
     }
 
     /// Track and settle impulse probes (also records the first time >= 50% of the dislocation is captured).
-    fn update_probes(&mut self, now: f64, cfg: &LeadLagConf, source: PriceSource) {
+    /// Returns `true` when at least one new event settled (the caller refreshes the empirical stats).
+    fn update_probes(&mut self, now: f64, cfg: &LeadLagConf, source: PriceSource) -> bool {
         let horizon = cfg.empirical_horizon_sec;
         let px_e = self.latest(VenueId::Entropy).map(|s| s.px(source));
         let px_h = self.latest(VenueId::Hedge).map(|s| s.px(source));
@@ -458,6 +505,7 @@ impl LeadLagEstimator {
             if now - p.t0 >= horizon {
                 let beta = (raw / p.disloc_bps.max(1.0)).clamp(-0.5, 1.5);
                 done.push(Event {
+                    leader: p.leader,
                     beta,
                     hit: raw > p.cost_bps,
                     tau: p.tau.unwrap_or(horizon),
@@ -465,12 +513,14 @@ impl LeadLagEstimator {
             }
         }
         self.probes.retain(|p| now - p.t0 < horizon);
+        let settled = !done.is_empty();
         for e in done {
             self.events.push_back(e);
             while self.events.len() > cfg.empirical_max_events.max(1) as usize {
                 self.events.pop_front();
             }
         }
+        settled
     }
 
     /// `true` when the statistical window and the basis window are warm.
@@ -570,27 +620,29 @@ impl LeadLagEstimator {
         chosen
     }
 
-    /// Rolling volatility of one venue over `window_sec`, in bps (grid returns rescaled by sqrt(W/dt)).
-    pub fn vol_bps(&self, v: VenueId, source: PriceSource, window_sec: f64, grid_ms: i64) -> f64 {
-        let dt = (grid_ms as f64 / 1000.0).max(0.001);
-        let latest = match self.latest(v) {
-            Some(s) => s.ts,
-            None => return 0.0,
-        };
-        let start = latest - window_sec;
-        let n = ((window_sec / dt).floor() as usize).max(2);
-        let mut prices = Vec::with_capacity(n);
-        for k in 0..=n {
-            if let Some(p) = self.price_at(v, start + k as f64 * dt, source) {
-                prices.push(p);
-            }
+}
+
+/// Forward-fill one venue's samples onto the `[start, start + (n-1)*dt]` grid in a single pass.
+/// Grid points before the venue's first sample stay `None` (no backward fill).
+fn grid_prices(
+    q: &VecDeque<BookSample>,
+    source: PriceSource,
+    start: f64,
+    dt: f64,
+    n: usize,
+) -> Vec<Option<f64>> {
+    let mut out = Vec::with_capacity(n);
+    let mut last: Option<f64> = None;
+    let mut i = 0usize;
+    for k in 0..n {
+        let t = start + k as f64 * dt;
+        while i < q.len() && q[i].ts <= t + 1e-9 {
+            last = Some(q[i].px(source));
+            i += 1;
         }
-        let rets: Vec<f64> = prices
-            .windows(2)
-            .map(|w| (w[1] / w[0] - 1.0) * 1e4)
-            .collect();
-        vol_scaled(&rets, window_sec, dt)
+        out.push(last);
     }
+    out
 }
 
 fn pearson(a: &[f64], b: &[f64]) -> f64 {
@@ -618,16 +670,16 @@ fn pearson(a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
-/// `std(returns) * sqrt(window / dt)`.
-fn vol_scaled(rets: &[f64], window_sec: f64, dt: f64) -> f64 {
-    let step = ((window_sec / dt).round() as usize)
-        .max(1)
-        .min(rets.len().max(1));
-    let tail = &rets[rets.len().saturating_sub(step)..];
-    if tail.len() < 2 {
+/// `std(returns over the whole stats window) * sqrt(horizon / dt)`.
+///
+/// The standard deviation MUST come from the full stats window. Taking it over the last
+/// `horizon/dt` returns makes the measure degenerate: for a single jump `X` in `k` returns,
+/// `std * sqrt(k) == |X|`, so the Z-score is always exactly 1.0 and no impulse can pass a 1.5 gate.
+fn vol_scaled(rets: &[f64], horizon_sec: f64, dt: f64) -> f64 {
+    if rets.len() < 2 {
         return 0.0;
     }
-    let mean = tail.iter().sum::<f64>() / tail.len() as f64;
-    let var = tail.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / (tail.len() - 1) as f64;
-    var.max(0.0).sqrt() * (window_sec / dt).max(1.0).sqrt()
+    let mean = rets.iter().sum::<f64>() / rets.len() as f64;
+    let var = rets.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / (rets.len() - 1) as f64;
+    var.max(0.0).sqrt() * (horizon_sec / dt).max(1.0).sqrt()
 }

@@ -2344,6 +2344,32 @@ pub fn lead_lag_conf(section: Option<&YamlNode>) -> Result<LeadLagConf, ConfigEr
             "lead_lag: daily_loss_stop_usd and leader_stale_exit_sec must be > 0".into(),
         ));
     }
+    if !(c.vol_floor_bps > 0.0) {
+        return Err(ConfigError("lead_lag.vol_floor_bps must be > 0".into()));
+    }
+    if !(c.stats_refresh_sec > 0.0) {
+        return Err(ConfigError("lead_lag.stats_refresh_sec must be > 0".into()));
+    }
+    if !(c.exit_retry_sec > 0.0) {
+        return Err(ConfigError("lead_lag.exit_retry_sec must be > 0".into()));
+    }
+    if !(c.signal_persist_sec >= 0.0) {
+        return Err(ConfigError(
+            "lead_lag.signal_persist_sec must be >= 0".into(),
+        ));
+    }
+    if !(c.min_impulse_zscore >= 0.0) {
+        return Err(ConfigError(
+            "lead_lag.min_impulse_zscore must be >= 0".into(),
+        ));
+    }
+    if c.min_grid_samples < 1 || c.min_basis_samples < 1 || c.min_impulse_samples < 1
+        || c.empirical_max_events < 1
+    {
+        return Err(ConfigError(
+            "lead_lag: min_grid_samples, min_basis_samples, min_impulse_samples and empirical_max_events must be >= 1".into(),
+        ));
+    }
     Ok(c)
 }
 

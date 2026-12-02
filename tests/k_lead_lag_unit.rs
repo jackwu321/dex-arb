@@ -423,6 +423,13 @@ fn pos() -> ActivePosition {
         exit_attempts: 0,
         last_exit_attempt_ts: 0.0,
         tau_at_entry_sec: 1.0,
+        realized_net_usd: 0.0,
+        realized_fee_usd: 0.0,
+        entry_leader_move_bps: 10.0,
+        entry_disloc_bps: 6.0,
+        entry_beta: 0.65,
+        entry_exp_net_bps: 5.0,
+        entry_book_rt_cost_bps: 2.0,
     }
 }
 
@@ -519,6 +526,80 @@ fn disloc_vanish_and_trailing_are_ordered() {
         signal::evaluate_exit(&cfg, &p, &m),
         Some(ExitReason::TrailingTP)
     );
+}
+
+#[test]
+fn signal_persist_zero_goes_on_the_first_qualifying_evaluation() {
+    let mut cfg = base_cfg();
+    cfg.signal_persist_sec = 0.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &good_ctx(), 100.0, None),
+        EntryOutcome::Go
+    );
+}
+
+#[test]
+fn background_volatility_lets_a_single_jump_pass_the_zscore_gate() {
+    let mut cfg = base_cfg();
+    cfg.require_empirical_edge = false;
+    cfg.stats_window_sec = 100.0;
+    cfg.min_grid_samples = 120;
+    cfg.grid_ms = 250;
+    let mut est = LeadLagEstimator::new();
+    let t0 = 1_000_000.0;
+    // 100 s of +/-2 bps background noise on the leader; the follower stays flat.
+    let mut e = 100.0;
+    for k in 0..=400 {
+        if k > 0 {
+            let r = if k % 2 == 0 { 2.0 } else { -2.0 };
+            e *= 1.0 + r / 1e4;
+        }
+        let t = t0 + k as f64 * 0.25;
+        est.on_book(VenueId::Entropy, sample(t, e), &cfg);
+        est.on_book(VenueId::Hedge, sample(t, 100.0), &cfg);
+    }
+    // A single large jump on the final sample.
+    let t = t0 + 401.0 * 0.25;
+    est.on_book(VenueId::Entropy, sample(t, e * 1.001), &cfg);
+    est.on_book(VenueId::Hedge, sample(t, 100.0), &cfg);
+    est.refresh(&cfg, t);
+
+    let vol = est.stats.vol_entropy_bps;
+    // ~2 bps per 250 ms step over a 1 s horizon => ~4 bps. The buggy tail-window std yields ~10.
+    assert!(vol > 0.0 && vol < 6.0, "background vol {vol}");
+    let mut ctx = good_ctx();
+    ctx.leader_delta_bps = 10.0;
+    ctx.vol_lead_bps = vol;
+    assert!(
+        !matches!(
+            signal::evaluate_entry(&cfg, &ctx, t, None),
+            EntryOutcome::Skip(SkipReason::LowZScore)
+        ),
+        "a 10 bps impulse must pass z >= 1.5 against ~4 bps background vol"
+    );
+}
+
+#[test]
+fn cold_start_does_not_backfill_prehistory_or_warm_the_grid() {
+    let cfg = base_cfg();
+    let mut est = LeadLagEstimator::new();
+    let t0 = 1_000_000.0;
+    for k in 0..=4 {
+        let t = t0 + k as f64 * 0.25;
+        est.on_book(VenueId::Entropy, sample(t, 100.0), &cfg);
+        est.on_book(VenueId::Hedge, sample(t, 100.0), &cfg);
+    }
+    // Pre-history has no answer (the old fallback returned the oldest price).
+    assert!(est.price_at(VenueId::Entropy, t0 - 1.0, PriceSource::Mid).is_none());
+    // Only the 1 s of real overlap contributes grid returns; the 300 s window is not fast-forwarded.
+    est.refresh(&cfg, t0 + 1.0);
+    assert!(est.stats.grid_samples > 0, "1 s of data gives some returns");
+    assert!(
+        est.stats.grid_samples < 10,
+        "grid_samples {} must not jump to the window size",
+        est.stats.grid_samples
+    );
+    assert!(!est.warm(&cfg), "1 s of data must not satisfy min_grid_samples=120");
 }
 
 #[test]

@@ -29,6 +29,15 @@ pub struct ActivePosition {
     pub last_exit_attempt_ts: f64,
     /// measured catching-up lag at entry (adaptive time stop)
     pub tau_at_entry_sec: f64,
+    /// net/fee PnL already booked by partial closes (used for the final round-trip verdict)
+    pub realized_net_usd: f64,
+    pub realized_fee_usd: f64,
+    /// entry-time signal/cost snapshot, written verbatim to the trade CSV (shadow calibration)
+    pub entry_leader_move_bps: f64,
+    pub entry_disloc_bps: f64,
+    pub entry_beta: f64,
+    pub entry_exp_net_bps: f64,
+    pub entry_book_rt_cost_bps: f64,
 }
 
 fn venue_key(v: VenueId) -> &'static str {
@@ -62,6 +71,13 @@ impl ActivePosition {
             "exit_attempts": self.exit_attempts,
             "last_exit_attempt_ts": self.last_exit_attempt_ts,
             "tau_at_entry_sec": self.tau_at_entry_sec,
+            "realized_net_usd": self.realized_net_usd,
+            "realized_fee_usd": self.realized_fee_usd,
+            "entry_leader_move_bps": self.entry_leader_move_bps,
+            "entry_disloc_bps": self.entry_disloc_bps,
+            "entry_beta": self.entry_beta,
+            "entry_exp_net_bps": self.entry_exp_net_bps,
+            "entry_book_rt_cost_bps": self.entry_book_rt_cost_bps,
         })
     }
 
@@ -88,6 +104,13 @@ impl ActivePosition {
                 .unwrap_or(0) as u32,
             last_exit_attempt_ts: f("last_exit_attempt_ts").unwrap_or(0.0),
             tau_at_entry_sec: f("tau_at_entry_sec").unwrap_or(0.0),
+            realized_net_usd: f("realized_net_usd").unwrap_or(0.0),
+            realized_fee_usd: f("realized_fee_usd").unwrap_or(0.0),
+            entry_leader_move_bps: f("entry_leader_move_bps").unwrap_or(0.0),
+            entry_disloc_bps: f("entry_disloc_bps").unwrap_or(0.0),
+            entry_beta: f("entry_beta").unwrap_or(0.0),
+            entry_exp_net_bps: f("entry_exp_net_bps").unwrap_or(0.0),
+            entry_book_rt_cost_bps: f("entry_book_rt_cost_bps").unwrap_or(0.0),
         })
     }
 }
@@ -164,16 +187,16 @@ impl LeadLagState {
         }
     }
 
-    /// Record a closed round trip: realized net PnL, win/loss streak, cooldowns.
-    pub fn record_close(
-        &mut self,
-        cfg: &crate::config::LeadLagConf,
-        net_usd: f64,
-        fee_usd: f64,
-        now: f64,
-    ) {
+    /// Book one exit fill's realized PnL and fees (called once per fill, partial or final).
+    pub fn add_fill_realized(&mut self, net_usd: f64, fee_usd: f64) {
         self.daily_realized_pnl += net_usd;
         self.fees_usd += fee_usd;
+    }
+
+    /// Record a closed round trip: win/loss streak and cooldowns. The daily realized PnL and fees were
+    /// already booked per fill via [`Self::add_fill_realized`]; `net_usd` is the CUMULATIVE net of the
+    /// whole round trip (used only for the verdict and the daily kill switch).
+    pub fn record_close(&mut self, cfg: &crate::config::LeadLagConf, net_usd: f64, now: f64) {
         self.trades += 1;
         if net_usd > 0.0 {
             self.wins += 1;

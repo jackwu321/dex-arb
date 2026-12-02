@@ -10,7 +10,7 @@ use entropy_arb_rs::book::{OrderBook, RawLevel, SharedBook};
 use entropy_arb_rs::clock::{self, TestClock};
 use entropy_arb_rs::config::{self, ConfVenueKind, Config, EnvSource, VenueConf};
 use entropy_arb_rs::engine::{Engine, PathPlan, RunMode};
-use entropy_arb_rs::lead_lag::state::TRADE_HEADER;
+use entropy_arb_rs::lead_lag::state::{ActivePosition, TRADE_HEADER};
 use entropy_arb_rs::shadow::simulate_ioc;
 use entropy_arb_rs::sync::{Event, NamedTask};
 use entropy_arb_rs::venue::{
@@ -73,6 +73,10 @@ struct FakeVenue {
     book: SharedBook,
     size_decimals: u32,
     sends: RefCell<Vec<Sent>>,
+    /// when set, `send_taker` returns this verbatim (unknown-outcome tests)
+    send_override: RefCell<Option<SendResult>>,
+    /// chain position reported by `fetch_position` (startup reconcile tests)
+    chain_pos: RefCell<f64>,
 }
 
 impl FakeVenue {
@@ -88,6 +92,8 @@ impl FakeVenue {
             book: OrderBook::shared(),
             size_decimals,
             sends: RefCell::new(Vec::new()),
+            send_override: RefCell::new(None),
+            chain_pos: RefCell::new(0.0),
         })
     }
     fn as_venue(self: &Rc<FakeVenue>) -> Rc<dyn Venue> {
@@ -170,6 +176,9 @@ impl Venue for FakeVenue {
             limit: limit_px,
             reduce_only,
         });
+        if let Some(r) = self.send_override.borrow().clone() {
+            return Ok(r);
+        }
         let r = {
             let b = self.book.borrow();
             simulate_ioc(
@@ -185,7 +194,7 @@ impl Venue for FakeVenue {
         Ok(r)
     }
     async fn fetch_position(&self) -> Result<f64, VenueError> {
-        Ok(0.0)
+        Ok(*self.chain_pos.borrow())
     }
     async fn fetch_margin(&self) -> Result<Option<MarginSnap>, VenueError> {
         Ok(Some(MarginSnap {
@@ -247,6 +256,7 @@ fn lead_lag_entry_take_profit_round_trip() {
         .build()
         .expect("rt");
     let local = tokio::task::LocalSet::new();
+    let mut daily_pnl = 0.0;
     local.block_on(&rt, async {
         // 60 s of quiet history at 100.00 on both venues -> structural basis 0.
         set_book(&e.book, 99.995, 100.005);
@@ -264,8 +274,7 @@ fn lead_lag_entry_take_profit_round_trip() {
         eng.ll_on_book_update(VenueId::Entropy, 1_000_060.5);
         eng.ll_on_book_update(VenueId::Hedge, 1_000_060.5);
 
-        // First call arms the persistence timer (persist = 0), second enters.
-        eng.ll_evaluate().await.expect("arm");
+        // signal_persist_sec = 0: a single qualifying evaluation enters immediately.
         eng.ll_evaluate().await.expect("entry");
         let pos = eng.ll.borrow().pos.clone();
         let pos = pos.expect("entry must open a follower position");
@@ -300,6 +309,7 @@ fn lead_lag_entry_take_profit_round_trip() {
         assert!((eng.st.borrow().v[VenueId::Hedge.idx()].position).abs() < 1e-9);
         assert_eq!(eng.ll.borrow().trades, 1);
         assert!(eng.ll.borrow().daily_realized_pnl > 0.0);
+        daily_pnl = eng.ll.borrow().daily_realized_pnl;
     });
     clock::reset_clock();
 
@@ -308,7 +318,313 @@ fn lead_lag_entry_take_profit_round_trip() {
     assert_eq!(lines.next(), Some(TRADE_HEADER));
     let row = lines.next().expect("one trade row");
     assert!(row.contains("take_profit"), "{row}");
+    // The daily PnL must equal the single CSV row's net exactly (no double booking).
+    let cols: Vec<&str> = row.split(',').collect();
+    let csv_net: f64 = cols[19].parse().expect("net_pnl_usd");
+    assert!(
+        (csv_net - daily_pnl).abs() < 1e-6,
+        "csv net {csv_net} vs daily {daily_pnl}"
+    );
     let state = std::fs::read_to_string(&paths.ll_state_json).expect("state file");
     assert_eq!(state.trim(), "null");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ------------------------------------------------------------------------------------------------
+// regression helpers / cases
+// ------------------------------------------------------------------------------------------------
+
+fn make_engine(
+    dir: &Path,
+    cfg: Config,
+    mode: RunMode,
+) -> (Rc<Engine>, Rc<FakeVenue>, Rc<FakeVenue>, PathPlan) {
+    let _ = std::fs::create_dir_all(dir.join("logs"));
+    let paths = PathPlan::for_mode(mode, &cfg, Path::new("."), &dir.join("logs")).expect("paths");
+    let e = FakeVenue::new(VenueId::Entropy, &cfg.entropy, 1);
+    let h = FakeVenue::new(VenueId::Hedge, &cfg.hedge, 2);
+    let eng = Engine::new(cfg, mode, paths.clone(), e.as_venue(), h.as_venue()).expect("engine");
+    eng.set_pair_constants();
+    (eng, e, h, paths)
+}
+
+fn injected_pos(entry_px: f64, qty: f64, entry_ts: f64, entry_fee_bps: f64) -> ActivePosition {
+    ActivePosition {
+        id: 7,
+        follower: VenueId::Hedge,
+        leader: VenueId::Entropy,
+        side: 1,
+        qty,
+        entry_px,
+        entry_ts,
+        entry_fee_bps,
+        leader_entry_mid: entry_px,
+        leader_peak_mid: entry_px,
+        basis_at_entry_bps: 0.0,
+        expected_move_bps: 10.0,
+        peak_mark_net_bps: 0.0,
+        exit_attempts: 0,
+        last_exit_attempt_ts: 0.0,
+        tau_at_entry_sec: 10.0,
+        realized_net_usd: 0.0,
+        realized_fee_usd: 0.0,
+        entry_leader_move_bps: 10.0,
+        entry_disloc_bps: 6.0,
+        entry_beta: 0.65,
+        entry_exp_net_bps: 5.0,
+        entry_book_rt_cost_bps: 2.0,
+    }
+}
+
+#[test]
+fn round_trip_books_pnl_and_fees_exactly_once() {
+    let dir = tmp_dir();
+    let mut cfg = load_cfg(&dir);
+    cfg.hedge.fee_bps = 2.0;
+    let (eng, e, h, paths) = make_engine(&dir, cfg, RunMode::Live);
+    let tc = TestClock::new(1_000_100.0);
+    clock::set_clock(tc.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        set_book(&e.book, 100.0, 100.02);
+        set_book(&h.book, 101.0, 101.02);
+        eng.ll.borrow_mut().pos = Some(injected_pos(100.0, 1.0, 1_000_090.0, 2.0));
+        eng.ll.borrow_mut().force_flatten = true;
+        eng.ll_evaluate().await.expect("exit");
+        let ll = eng.ll.borrow();
+        assert!(ll.pos.is_none(), "must fully flatten");
+        assert_eq!(ll.trades, 1);
+        // gross +1.0000; fees (100*2 + 101*2) * 1 / 1e4 = 0.0402; net 0.9598.
+        assert!((ll.fees_usd - 0.0402).abs() < 1e-9, "fees {}", ll.fees_usd);
+        assert!(
+            (ll.daily_realized_pnl - 0.9598).abs() < 1e-9,
+            "daily {}",
+            ll.daily_realized_pnl
+        );
+    });
+    clock::reset_clock();
+
+    let csv = std::fs::read_to_string(&paths.ll_trades_csv).expect("trade csv");
+    let row = csv.lines().nth(1).expect("row");
+    let cols: Vec<&str> = row.split(',').collect();
+    let f = |i: usize| cols[i].parse::<f64>().expect("number");
+    assert!((f(10) - 10.0).abs() < 1e-9, "leader_move_bps {}", cols[10]);
+    assert!((f(11) - 6.0).abs() < 1e-9, "disloc_at_entry_bps {}", cols[11]);
+    assert!((f(12) - 0.65).abs() < 1e-9, "est_beta {}", cols[12]);
+    assert!((f(13) - 5.0).abs() < 1e-9, "exp_net_bps {}", cols[13]);
+    assert!((f(14) - 2.0).abs() < 1e-9, "book_rt_cost_bps {}", cols[14]);
+    assert!((f(18) - 0.0402).abs() < 1e-9, "fee_usd {}", cols[18]);
+    assert!((f(19) - 0.9598).abs() < 1e-9, "net_pnl_usd {}", cols[19]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unresolved_entry_is_registered_and_blocks_the_next_tick() {
+    let dir = tmp_dir();
+    let cfg = load_cfg(&dir);
+    let (eng, e, h, _paths) = make_engine(&dir, cfg, RunMode::Live);
+    let tc = TestClock::new(1_000_060.5);
+    clock::set_clock(tc.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        set_book(&e.book, 99.995, 100.005);
+        set_book(&h.book, 99.995, 100.005);
+        for k in 0..=60 {
+            let t = 1_000_000.0 + k as f64;
+            tc.set_wall(t);
+            eng.ll_on_book_update(VenueId::Entropy, t);
+            eng.ll_on_book_update(VenueId::Hedge, t);
+        }
+        tc.set_wall(1_000_060.5);
+        set_book(&e.book, 100.095, 100.105);
+        set_book(&h.book, 99.995, 100.005);
+        eng.ll_on_book_update(VenueId::Entropy, 1_000_060.5);
+        eng.ll_on_book_update(VenueId::Hedge, 1_000_060.5);
+        *h.send_override.borrow_mut() = Some(SendResult {
+            status: "sent-unconfirmed".into(),
+            filled_base: 0.0,
+            avg_px: None,
+            err: None,
+            unresolved: true,
+            coi: None,
+        });
+
+        eng.ll_evaluate().await.expect("entry attempt");
+        assert!(
+            eng.st.borrow().unresolved_ts[VenueId::Hedge.idx()].is_some(),
+            "unknown outcome must be registered"
+        );
+        assert!(eng.reconcile_evt.is_set(), "reconcile must be requested");
+        assert!(eng.ll.borrow().pos.is_none());
+        assert_eq!(h.sends.borrow().len(), 1);
+
+        // Blocked by the unresolved gate: no second order.
+        eng.ll_evaluate().await.expect("blocked tick");
+        assert_eq!(h.sends.borrow().len(), 1, "must not retry while unresolved");
+    });
+    clock::reset_clock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reconcile_uses_the_local_position_or_fixed_leader_and_halts_unknown_auto() {
+    let dir = tmp_dir();
+    let mut cfg = load_cfg(&dir);
+    cfg.lead_lag.leader_mode = "entropy".into();
+    let (eng, _e, _h, _paths) = make_engine(&dir, cfg, RunMode::Live);
+    let tc = TestClock::new(1_000_100.0);
+    clock::set_clock(tc.clone());
+    let _rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    // No estimator leader yet (startup), fixed mode: adopt the orphan on the follower.
+    eng.ll_on_reconcile(VenueId::Hedge, 1.5);
+    {
+        let ll = eng.ll.borrow();
+        let pos = ll.pos.as_ref().expect("orphan adopted");
+        assert_eq!(pos.leader, VenueId::Entropy);
+        assert_eq!(pos.follower, VenueId::Hedge);
+        assert_eq!(pos.side, 1);
+        assert!((pos.qty - 1.5).abs() < 1e-12);
+        assert!(ll.force_flatten);
+    }
+
+    // Auto with no decided leader cannot attribute the chain position: halt.
+    eng.ll.borrow_mut().pos = None;
+    eng.ll.borrow_mut().halted = false;
+    eng.cfg.borrow_mut().lead_lag.leader_mode = "auto".into();
+    eng.ll_on_reconcile(VenueId::Hedge, 2.0);
+    assert!(eng.ll.borrow().halted, "unknown Auto leader must halt");
+    assert!(eng.ll.borrow().pos.is_none());
+    clock::reset_clock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shutdown_flatten_closes_the_position_with_reduce_only() {
+    let dir = tmp_dir();
+    let cfg = load_cfg(&dir);
+    let (eng, e, h, _paths) = make_engine(&dir, cfg, RunMode::Live);
+    let tc = TestClock::new(1_000_100.0);
+    clock::set_clock(tc.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        set_book(&e.book, 99.9, 100.1);
+        set_book(&h.book, 99.9, 100.1);
+        eng.ll.borrow_mut().pos = Some(injected_pos(100.0, 1.0, 1_000_090.0, 0.0));
+        eng.ll_shutdown_flatten().await;
+        assert!(eng.ll.borrow().pos.is_none(), "shutdown must flatten");
+        let sends = h.sends.borrow();
+        let last = sends.last().expect("a close order");
+        assert!(last.reduce_only, "close must be reduce-only");
+        assert!(!last.is_buy);
+    });
+    clock::reset_clock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn seed_quiet_estimator(
+    eng: &Rc<Engine>,
+    e: &Rc<FakeVenue>,
+    h: &Rc<FakeVenue>,
+    now: f64,
+) {
+    set_book(&e.book, 99.995, 100.005);
+    set_book(&h.book, 99.995, 100.005);
+    eng.ll_on_book_update(VenueId::Entropy, now);
+    eng.ll_on_book_update(VenueId::Hedge, now);
+    eng.ll.borrow_mut().estimator.seed_basis(-10.0, now);
+}
+
+#[test]
+fn quiet_book_still_schedules_the_next_exit_check() {
+    let dir = tmp_dir();
+    let mut cfg = load_cfg(&dir);
+    cfg.lead_lag.leader_stale_exit_sec = 1_000.0;
+    cfg.staleness_sec = 1_000.0;
+    let (eng, e, h, _paths) = make_engine(&dir, cfg, RunMode::Live);
+    let tc = TestClock::new(1_000_100.0);
+    clock::set_clock(tc.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        seed_quiet_estimator(&eng, &e, &h, 1_000_100.0);
+        eng.ll.borrow_mut().pos = Some(injected_pos(100.0, 1.0, 1_000_099.0, 0.0));
+        eng.st.borrow_mut().poke_due = None;
+        eng.ll_evaluate().await.expect("passive exit evaluation");
+        assert!(eng.ll.borrow().pos.is_some(), "no exit yet");
+        assert!(
+            eng.st.borrow().poke_due.is_some(),
+            "a quiet book must still schedule a wake-up"
+        );
+    });
+    clock::reset_clock();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn timeout_exit_fires_without_a_new_book_update() {
+    let dir = tmp_dir();
+    let mut cfg = load_cfg(&dir);
+    cfg.lead_lag.leader_stale_exit_sec = 1_000.0;
+    cfg.staleness_sec = 1_000.0;
+    let (eng, e, h, paths) = make_engine(&dir, cfg, RunMode::Live);
+    let tc = TestClock::new(1_000_100.0);
+    clock::set_clock(tc.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        seed_quiet_estimator(&eng, &e, &h, 1_000_100.0);
+        // 20 s held (> max_hold_sec = 10) with no further book frames.
+        eng.ll.borrow_mut().pos = Some(injected_pos(100.0, 1.0, 1_000_080.0, 0.0));
+        eng.ll_evaluate().await.expect("timeout exit");
+        assert!(eng.ll.borrow().pos.is_none(), "timeout must flatten");
+        assert!(h.sends.borrow().last().is_some_and(|s| s.reduce_only));
+    });
+    clock::reset_clock();
+    let csv = std::fs::read_to_string(&paths.ll_trades_csv).expect("trade csv");
+    assert!(csv.contains("timeout_exit"), "{csv}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shadow_startup_does_not_import_the_live_chain_position() {
+    let dir = tmp_dir();
+    let cfg = load_cfg(&dir);
+    let (eng, e, h, _paths) = make_engine(&dir, cfg, RunMode::Shadow);
+    *e.chain_pos.borrow_mut() = 1.0;
+    *h.chain_pos.borrow_mut() = 3.0;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        // STRICT startup reconcile (this is the pass that used to bypass the shadow guard).
+        eng.reconcile_positions(false, true).await.expect("reconcile");
+        let st = eng.st.borrow();
+        assert_eq!(st.v[VenueId::Entropy.idx()].position, 0.0);
+        assert_eq!(st.v[VenueId::Hedge.idx()].position, 0.0);
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }
