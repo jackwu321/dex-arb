@@ -422,17 +422,22 @@ impl Engine {
             self.ll_skiplog("entry", why);
             return Ok(());
         };
-        if let Some(block) =
-            self.risk_gate_leg(follower, side as f64 * plan.qty, plan.limit_px, now)
-        {
-            log_info!(
-                ENGINE,
-                "[LL] risk gate blocked entry on %s: %s",
-                self.ll_venue_name(follower),
-                block
-            );
-            self.ll_skiplog("entry", SkipReason::RiskGate);
-            return Ok(());
+        if self.cfg.borrow().risk.enabled {
+            let block = if now < self.st.borrow().risk_block_until {
+                Some("cooling down after an automatic reduce".to_string())
+            } else {
+                self.risk_gate_leg(follower, side as f64 * plan.qty, plan.limit_px, now)
+            };
+            if let Some(block) = block {
+                log_info!(
+                    ENGINE,
+                    "[LL] risk gate blocked entry on %s: %s",
+                    self.ll_venue_name(follower),
+                    block
+                );
+                self.ll_skiplog("entry", SkipReason::RiskGate);
+                return Ok(());
+            }
         }
         self.ll_execute_entry(&cfg, leader, follower, side, &plan, leader_delta, disloc, now)
             .await
