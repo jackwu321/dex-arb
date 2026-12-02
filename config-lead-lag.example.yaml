@@ -1,0 +1,88 @@
+# Lead-lag directional arbitrage example (Entropy/HL builder dex <-> Lighter).
+# Every number is a conservative placeholder: tune with your own recorded BBO data.
+# The legacy two-leg hedge config keys are kept; only `lead_lag.enabled: true` switches modes.
+#
+# 跨交易所价格领先性套利示例配置（所有数值均为保守占位值，实盘前请用自有 BBO 数据回测调参）。
+# 保留原有双腿对冲配置段；仅 `lead_lag.enabled: true` 时切换到本策略。
+
+thresholds: {midline_bps: 0.0, upper_bps: 30.0, lower_bps: 30.0, no_loss_exit: true}
+entropy: {dex: io, taker_fee_bps: 0.9, maker_fee_bps: 0.0, max_position_usd: 1000, max_orders_per_min: 120}
+hedge:   {taker_fee_bps: 0.0, maker_fee_bps: 0.0, max_position_usd: 1000, max_orders_per_min: 30}
+sizing:  {take_fraction: 0.5, max_order_notional_usd: 50, min_order_notional_usd: 10, dynamic: false, weights_file: weights.yaml}
+inventory: {scale_bps: 10.0, floor_frac: 0.5}
+execution: {premium_persist_sec: 0.3, cooldown_sec: 0.0, leverage: 3, staleness_sec: 10.0, entropy_data_gap_sec: 8.0, hedge_data_gap_sec: 6.0, data_lag_sec: 2.0, reconcile_sec: 30.0, no_open_windows_et: "", no_trade_windows_et: ""}
+recorder: {enabled: true, csv: logs/minutes.csv}
+logging: {level: INFO, status_interval_sec: 30.0, trades_csv: logs/trades.csv, dashboard: false, file: logs/engine.log}
+risk: {enabled: true, gate_fail_closed: true, min_open_distance: 0.10, reserve_usd: 20, hedge_reserve_usd: 20, auto_topup: true, topup_distance: 0.08, topup_target_distance: 0.12, topup_cooldown_sec: 300}
+
+lead_lag:
+  enabled: true                     # true = lead-lag directional; false = legacy two-leg hedge
+  leader_mode: "auto"               # "entropy" | "hedge" | "auto"
+  price_source: "mid"               # "mid" | "micro"
+
+  # Lead-lag estimator
+  stats_window_sec: 300.0           # CCF/volatility rolling window (s)
+  basis_window_sec: 600.0           # structural basis median window (s)
+  grid_ms: 250                      # CCF resampling step (ms), 50..=2000
+  max_lag_sec: 3.0                  # maximum lag checked (s)
+  stats_refresh_sec: 5.0            # estimator recompute interval (s)
+  min_grid_samples: 120             # minimum resampled points (30s @ 250ms)
+  min_basis_samples: 30             # minimum 1 Hz basis samples
+  require_empirical_edge: true      # require the measured lead/lag relation before trading
+  min_llr: 1.30                     # minimum lead-lag ratio
+  min_lead_corr: 0.15               # minimum peak cross-correlation
+  min_impulse_samples: 10           # events needed before beta/hit-rate gates apply
+  min_follow_beta: 0.35             # minimum follow-through capture ratio
+  min_hit_rate: 0.50                # minimum cost-covering hit rate
+  prior_beta: 0.65                  # cold-start capture ratio (shrunk towards measurements)
+  beta_cap: 0.85                    # upper clamp of the captured-move forecast
+  empirical_horizon_sec: 5.0        # impulse follow-through observation window (s)
+  empirical_max_events: 100         # impulse ring buffer size
+
+  # Entry signal and real L2 cost model
+  impulse_window_sec: 1.0           # leader impulse lookback (s)
+  min_impulse_bps: 5.0              # minimum leader directional move (bps)
+  min_impulse_zscore: 1.5           # impulse Z-score gate (0 = off)
+  vol_floor_bps: 1.0                # volatility floor (bps)
+  signal_persist_sec: 0.10          # persistence confirmation (s)
+  max_leader_retrace_frac: 0.30     # max retrace during confirmation (fraction of the impulse)
+  min_disloc_bps: 4.0               # minimum residual dislocation (bps)
+  max_follower_caught_frac: 0.40    # maximum follower catch-up before entry
+  take_fraction: 0.5                # fraction of the profitable depth taken
+  min_net_edge_bps: 2.0             # net edge floor after real depth + both fees + buffer
+  latency_slip_buffer_bps: 1.0      # adverse-selection/latency buffer (bps)
+  entry_slippage_bps: 2.0           # extra IOC slippage, still clamped by the economic limit
+  max_follower_spread_bps: 15.0
+  max_leader_spread_bps: 15.0
+  max_volatility_bps: 40.0
+
+  # Position sizing and exits
+  max_position_usd: 200.0           # clamped by hard_limits.yaml (unlisted symbol -> 0)
+  max_order_notional_usd: 100.0     # clamped by hard_limits.yaml
+  min_hold_sec: 0.25
+  max_hold_sec: 10.0
+  adaptive_timeout_mult: 0.0        # >0 = mult * measured catching-up lag
+  take_profit_bps: 12.0
+  tp_capture_frac: 0.75
+  min_tp_bps: 1.5
+  converge_exit_bps: 1.0
+  trailing_activate_bps: 4.0        # 0 = disabled
+  trailing_drawdown_bps: 2.0
+  leader_reversal_stop_bps: 3.0
+  leader_retrace_stop_bps: 5.0
+  disloc_vanish_bps: 0.5
+  adverse_stop_bps: 8.0
+  exit_slippage_bps: 4.0
+  stop_slippage_bps: 15.0
+  max_exit_slippage_bps: 50.0
+  exit_retry_sec: 0.30
+  max_exit_retries: 5
+  leader_stale_exit_sec: 2.0
+
+  # Circuit breakers
+  post_trade_cooldown_sec: 2.0
+  post_loss_cooldown_sec: 10.0
+  max_consecutive_losses: 4
+  loss_cooldown_sec: 300.0
+  daily_loss_stop_usd: 50.0         # clamped by hard_limits.yaml daily_loss_stop_usd
+  flatten_on_shutdown: true

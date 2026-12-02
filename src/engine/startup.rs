@@ -66,6 +66,10 @@ impl Engine {
         // `if hedge.kind == "hl": share_nonces_with` and the shared-account guard: NOT USED BY the default setup (Lighter).
 
         self.set_pair_constants();
+        let ll_enabled = self.cfg.borrow().lead_lag.enabled;
+        if ll_enabled {
+            self.ll_init().await;
+        }
 
         if self.mode.is_shadow() {
             // DEVIATION: DESIGN §12.23 — the shadow never sends an order; its own banner instead of LIVE's.
@@ -116,7 +120,7 @@ impl Engine {
             (parts.join(" "), 0.0 + st.v[0].position + st.v[1].position)
         };
         log_info!(ENGINE, "starting positions: %s (net %+.6g)", pos_text, net);
-        if no_loss_exit {
+        if no_loss_exit && !ll_enabled {
             self.lots_init().await;
         }
         if dynamic_caps {
@@ -130,7 +134,7 @@ impl Engine {
             st.v[1].cap_usd = 0.0;
         }
 
-        if net.abs() > self.net_tol() {
+        if !ll_enabled && net.abs() > self.net_tol() {
             self.reconcile_evt.set(); // 11-13 review: do not sit on a naked leg for a whole reconcile interval
         }
         let tasks = self.start_tasks();
@@ -205,8 +209,12 @@ impl Engine {
         tasks.push(spawn_named("telemetry", async move { eng.telemetry_loop().await }));
         let eng = Rc::clone(self);
         tasks.push(spawn_named("strategy", async move { eng.strategy_loop().await }));
-        let eng = Rc::clone(self);
-        tasks.push(spawn_named("midline", async move { eng.midline_loop().await }));
+        if self.cfg.borrow().lead_lag.enabled {
+            log_warning!(ENGINE, "[LL] midline band task not started (lead-lag does not use the midline)");
+        } else {
+            let eng = Rc::clone(self);
+            tasks.push(spawn_named("midline", async move { eng.midline_loop().await }));
+        }
         let eng = Rc::clone(self);
         tasks.push(spawn_named("balances", async move { eng.balance_loop().await }));
         let eng = Rc::clone(self);

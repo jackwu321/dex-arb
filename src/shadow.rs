@@ -198,6 +198,9 @@ impl Venue for ShadowVenue {
     fn fee_bps(&self) -> f64 {
         self.inner.fee_bps()
     }
+    fn maker_fee_bps(&self) -> f64 {
+        self.inner.maker_fee_bps()
+    }
     fn orders_per_min(&self) -> u32 {
         self.inner.orders_per_min()
     }

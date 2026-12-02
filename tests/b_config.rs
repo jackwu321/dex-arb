@@ -193,7 +193,7 @@ fn test_unknown_key_rejected() {
     let e = expect_error(&format!("{MINIMAL}\nthresholdz:\n  x: 1\n"), "unknown config key 'thresholdz'", "ABC", "lighter-rh");
     assert_eq!(
         e,
-        "unknown config key 'thresholdz' (valid: entropy, execution, hedge, inventory, logging, recorder, risk, single_leg, sizing, thresholds)"
+        "unknown config key 'thresholdz' (valid: entropy, execution, hedge, inventory, lead_lag, logging, recorder, risk, single_leg, sizing, thresholds)"
     );
     let e = expect_error(&format!("{MINIMAL}\nsizing:\n  take_fractionn: 0.5\n"), "sizing.take_fractionn", "ABC", "lighter-rh");
     assert_eq!(
@@ -398,7 +398,7 @@ fn validator_messages() {
     assert_eq!(m("sizing: {take_fraction: null}\n"), "'sizing.take_fraction' must be a number, got None");
     assert_eq!(m("sizing: {take_fraction: '0.5'}\n"), "'sizing.take_fraction' must be a number, got '0.5'");
     assert_eq!(m("sizing: {take_fraction: yes}\n"), "'sizing.take_fraction' must be a number, got True");
-    assert_eq!(m("thresholds2: 1\n"), "unknown config key 'thresholds2' (valid: entropy, execution, hedge, inventory, logging, recorder, risk, single_leg, sizing, thresholds)");
+    assert_eq!(m("thresholds2: 1\n"), "unknown config key 'thresholds2' (valid: entropy, execution, hedge, inventory, lead_lag, logging, recorder, risk, single_leg, sizing, thresholds)");
     assert_eq!(m("execution: {use_bbo: 'yes'}\n"), "'execution.use_bbo' must be true/false, got 'yes'");
     assert_eq!(m("logging: {level: [1, 2]}\n"), "'logging.level' must be a string, got [1, 2]");
     assert_eq!(m("logging: {level: {a: 1}}\n"), "'logging.level' must be a string, got {'a': 1}");

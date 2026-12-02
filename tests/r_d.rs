@@ -19,6 +19,7 @@ fn conf() -> VenueConf {
         label: "ENTROPY".into(),
         symbol: "TKN".into(),
         fee_bps: 0.1,
+        maker_fee_bps: 0.0,
         cap_usd: 2450.0,
         orders_per_min: 60,
         hl_dex: "io".into(),

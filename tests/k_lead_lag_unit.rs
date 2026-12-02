@@ -1,0 +1,536 @@
+//! Lead-lag unit tests: config/validation, estimator (basis + CCF + leader choice), real-depth cost
+//! model, entry gate and the P1..P5 exit priority.
+
+use entropy_arb_rs::config::{self, EnvSource, LeadLagConf, LoadError};
+use entropy_arb_rs::lead_lag::cost::{self, CostParams};
+use entropy_arb_rs::lead_lag::estimator::{EstimatorSnapshot, LeadLagEstimator};
+use entropy_arb_rs::lead_lag::signal::{self, EntryCtx, EntryOutcome};
+use entropy_arb_rs::lead_lag::state::ActivePosition;
+use entropy_arb_rs::lead_lag::{BookSample, ExitReason, MarkState, PriceSource, SkipReason};
+use entropy_arb_rs::venue::VenueId;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+fn tmp_dir() -> PathBuf {
+    let n = SEQ.fetch_add(1, Ordering::SeqCst);
+    let d = std::env::temp_dir().join(format!("k_ll-{}-{}", std::process::id(), n));
+    std::fs::create_dir_all(&d).expect("mkdir");
+    d
+}
+
+fn load(yaml: &str) -> Result<config::Config, LoadError> {
+    let p = tmp_dir().join("cfg.yaml");
+    std::fs::write(&p, yaml).expect("write");
+    config::load_config(&p, &EnvSource::None, "ABC", "lighter")
+}
+
+fn base_cfg() -> LeadLagConf {
+    LeadLagConf::default()
+}
+
+fn sample(ts: f64, px: f64) -> BookSample {
+    BookSample {
+        ts,
+        bid: px * 0.99995,
+        bid_sz: 100.0,
+        ask: px * 1.00005,
+        ask_sz: 100.0,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// configuration
+// ------------------------------------------------------------------------------------------------
+
+#[test]
+fn lead_lag_config_parses_without_thresholds_and_defaults() {
+    let cfg = load(
+        "\nlead_lag:\n  enabled: true\n  leader_mode: entropy\n  require_empirical_edge: false\n\
+         entropy: {taker_fee_bps: 0.9, maker_fee_bps: 0.4}\n",
+    )
+    .expect("lead_lag config loads");
+    assert!(cfg.lead_lag.enabled);
+    assert_eq!(cfg.lead_lag.leader_mode, "entropy");
+    assert_eq!(cfg.lead_lag.grid_ms, 250);
+    assert_eq!(cfg.lead_lag.max_hold_sec, 10.0);
+    assert_eq!(cfg.lead_lag.prior_beta, 0.65);
+    assert_eq!(cfg.entropy.fee_bps, 0.9);
+    assert_eq!(cfg.entropy.maker_fee_bps, 0.4);
+    assert_eq!(cfg.midline_bps, 0.0);
+}
+
+#[test]
+fn lead_lag_config_rejects_bad_values() {
+    let e = load("\nlead_lag:\n  enabled: true\n  leader_mode: bogus\n").unwrap_err();
+    match e {
+        LoadError::Config(e) => assert!(e.0.contains("leader_mode"), "{}", e.0),
+        LoadError::Other(e) => panic!("expected ConfigError, got {e}"),
+    }
+    let e = load("\nlead_lag:\n  enabled: true\n  price_source: vwap\n").unwrap_err();
+    match e {
+        LoadError::Config(e) => assert!(e.0.contains("price_source"), "{}", e.0),
+        LoadError::Other(e) => panic!("expected ConfigError, got {e}"),
+    }
+    let e = load("\nlead_lag:\n  enabled: true\n  prior_beta: 0.9\n  beta_cap: 0.5\n").unwrap_err();
+    match e {
+        LoadError::Config(e) => assert!(e.0.contains("prior_beta"), "{}", e.0),
+        LoadError::Other(e) => panic!("expected ConfigError, got {e}"),
+    }
+    // mutually exclusive with single_leg
+    let e = load("\nlead_lag:\n  enabled: true\nsingle_leg:\n  enabled: true\n").unwrap_err();
+    match e {
+        LoadError::Config(e) => assert!(e.0.contains("single_leg"), "{}", e.0),
+        LoadError::Other(e) => panic!("expected ConfigError, got {e}"),
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// estimator
+// ------------------------------------------------------------------------------------------------
+
+fn feed_pair(
+    est: &mut LeadLagEstimator,
+    cfg: &LeadLagConf,
+    entropy: &[f64],
+    hedge: &[f64],
+    t0: f64,
+) {
+    for (k, (e, h)) in entropy.iter().zip(hedge.iter()).enumerate() {
+        let t = t0 + k as f64 * 0.25;
+        est.on_book(VenueId::Entropy, sample(t, *e), cfg);
+        est.on_book(VenueId::Hedge, sample(t, *h), cfg);
+    }
+}
+
+fn random_walk(n: usize, seed: u64, amp_bps: f64) -> (Vec<f64>, Vec<f64>) {
+    let mut x = seed;
+    let mut px = 100.0;
+    let mut prices = Vec::with_capacity(n);
+    let mut rets = Vec::with_capacity(n);
+    for _ in 0..n {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((x >> 33) as f64 / (1u64 << 31) as f64) - 1.0; // [-1, 1)
+        let r = u * amp_bps;
+        rets.push(r);
+        px *= 1.0 + r / 1e4;
+        prices.push(px);
+    }
+    (prices, rets)
+}
+
+fn delayed_series(rets: &[f64], lag: usize, start: f64) -> Vec<f64> {
+    let mut out = Vec::with_capacity(rets.len());
+    let mut px = start;
+    for k in 0..rets.len() {
+        let r = if k >= lag { rets[k - lag] } else { 0.0 };
+        px *= 1.0 + r / 1e4;
+        out.push(px);
+    }
+    out
+}
+
+#[test]
+fn estimator_detects_entropy_leading_hedge() {
+    let mut cfg = base_cfg();
+    cfg.require_empirical_edge = false;
+    cfg.leader_mode = "auto".into();
+    cfg.stats_window_sec = 100.0;
+    cfg.min_grid_samples = 120;
+    cfg.min_basis_samples = 10;
+    cfg.grid_ms = 250;
+    let (e, rets) = random_walk(400, 7, 8.0);
+    let h = delayed_series(&rets, 4, 100.0); // Hedge repeats Entropy 1 s later
+    let mut est = LeadLagEstimator::new();
+    feed_pair(&mut est, &cfg, &e, &h, 1_000_000.0);
+    est.refresh(&cfg, 1_000_000.0 + 399.0 * 0.25);
+    let s: EstimatorSnapshot = est.stats;
+    assert!(s.llr_eh > 1.3, "llr_eh {} (llr_he {})", s.llr_eh, s.llr_he);
+    assert!(s.rho_peak_eh > 0.7, "rho_peak_eh {}", s.rho_peak_eh);
+    assert!((s.lag_eh_sec - 1.0).abs() < 0.35, "lag_eh {}", s.lag_eh_sec);
+    assert_eq!(est.choose_leader(&cfg, None), Some(VenueId::Entropy));
+}
+
+#[test]
+fn estimator_detects_hedge_leading_entropy_and_flat_market_has_no_leader() {
+    let mut cfg = base_cfg();
+    cfg.require_empirical_edge = false;
+    cfg.leader_mode = "auto".into();
+    cfg.stats_window_sec = 100.0;
+    cfg.min_grid_samples = 120;
+    cfg.min_basis_samples = 10;
+    let (h, rets) = random_walk(400, 11, 8.0);
+    let e = delayed_series(&rets, 4, 100.0);
+    let mut est = LeadLagEstimator::new();
+    feed_pair(&mut est, &cfg, &e, &h, 1_000_000.0);
+    est.refresh(&cfg, 1_000_000.0 + 399.0 * 0.25);
+    assert!(est.stats.llr_he > 1.3, "llr_he {}", est.stats.llr_he);
+    assert_eq!(est.choose_leader(&cfg, None), Some(VenueId::Hedge));
+
+    // A flat market has zero variance in both return series: no lead-lag relation.
+    let flat: Vec<f64> = (0..400)
+        .map(|k| 1_000_000.0 + k as f64 * 0.25)
+        .map(|_| 100.0)
+        .collect();
+    let flat_t: Vec<f64> = (0..400).map(|k| 1_000_000.0 + k as f64 * 0.25).collect();
+    let mut est2 = LeadLagEstimator::new();
+    for k in 0..400 {
+        est2.on_book(VenueId::Entropy, sample(flat_t[k], flat[k]), &cfg);
+        est2.on_book(VenueId::Hedge, sample(flat_t[k], flat[k]), &cfg);
+    }
+    est2.refresh(&cfg, 1_000_000.0 + 399.0 * 0.25);
+    assert_eq!(est2.choose_leader(&cfg, None), None);
+}
+
+#[test]
+fn structural_basis_is_removed_from_the_dislocation() {
+    let mut cfg = base_cfg();
+    cfg.price_source = "mid".into();
+    cfg.require_empirical_edge = false;
+    let mut est = LeadLagEstimator::new();
+    // Stable -10 bps basis: Entropy 99.90 vs Hedge 100.00.
+    for k in 0..80 {
+        let t = 1_000_000.0 + k as f64;
+        est.on_book(VenueId::Entropy, sample(t, 99.90), &cfg);
+        est.on_book(VenueId::Hedge, sample(t, 100.0), &cfg);
+    }
+    let b = est.basis_bps().expect("basis");
+    assert!((b + 10.0).abs() < 0.05, "basis {b}");
+    assert!(est.disloc_bps(VenueId::Entropy, 1).unwrap().abs() < 0.05);
+    assert!(est.disloc_bps(VenueId::Entropy, -1).unwrap().abs() < 0.05);
+    // Entropy jumps +8 bps relative to the structural basis: residual dislocation ≈ +8.
+    est.on_book(VenueId::Entropy, sample(1_000_080.5, 99.90 * 1.0008), &cfg);
+    est.on_book(VenueId::Hedge, sample(1_000_080.5, 100.0), &cfg);
+    let d = est.disloc_bps(VenueId::Entropy, 1).expect("disloc");
+    assert!((d - 8.0).abs() < 0.05, "disloc {d}");
+}
+
+// ------------------------------------------------------------------------------------------------
+// cost model
+// ------------------------------------------------------------------------------------------------
+
+fn cost_cfg() -> LeadLagConf {
+    let mut c = base_cfg();
+    c.latency_slip_buffer_bps = 0.0;
+    c.entry_slippage_bps = 2.0;
+    c.min_net_edge_bps = 2.0;
+    c.take_fraction = 1.0;
+    c.beta_cap = 1.0;
+    c
+}
+
+#[test]
+fn cost_model_charges_spread_depth_and_no_double_fee() {
+    let cfg = cost_cfg();
+    let asks = vec![(100.0, 1.0), (100.1, 10.0)];
+    let bids = vec![(99.99, 2.0), (99.90, 10.0)];
+    let round = |px: f64, up: bool| {
+        let grid = 0.01;
+        if up {
+            (px / grid).ceil() * grid
+        } else {
+            (px / grid).floor() * grid
+        }
+    };
+    let p = CostParams {
+        cfg: &cfg,
+        side: 1,
+        asks: &asks,
+        bids: &bids,
+        entry_fee_bps: 0.0,
+        exit_fee_bps: 0.0,
+        beta: 1.0,
+        disloc_bps: 10.0,
+        notional_cap: 10_000.0,
+        size_step: 0.01,
+        min_base: 0.01,
+        min_notional: 1.0,
+        px_round: &round,
+    };
+    let (plan, _) = cost::plan_lead_lag(&p);
+    let plan = plan.expect("plan");
+    assert!((plan.qty - 1.0).abs() < 1e-9, "qty {}", plan.qty);
+    // econ = 99.99 * 1.001 / (1 + 0.0002) = 100.0700...
+    // net = 99.99 * (1 + 10bp) - 100 = +0.08999 USD on a 100 USD notional = 8.999 bps.
+    assert!((plan.cost.entry_vwap - 100.0).abs() < 1e-9);
+    assert!((plan.cost.exit_vwap_now - 99.99).abs() < 1e-9);
+    assert!(
+        (plan.cost.net_bps - 8.999).abs() < 1e-6,
+        "net {}",
+        plan.cost.net_bps
+    );
+    assert!((plan.cost.book_rt_cost_bps - ((100.0 / 99.99 - 1.0) * 1e4)).abs() < 1e-6);
+    assert!(plan.limit_px <= 100.02 + 1e-9 && plan.limit_px >= 100.0);
+}
+
+#[test]
+fn cost_model_rejects_a_thin_or_costly_book() {
+    let cfg = cost_cfg();
+    // 1 bp of spread and 10 bps of depth impact on entry/exit: no edge left.
+    let asks = vec![(100.0, 0.05), (100.5, 100.0)];
+    let bids = vec![(99.99, 0.05), (99.5, 100.0)];
+    let round = |px: f64, _up: bool| px;
+    let p = CostParams {
+        cfg: &cfg,
+        side: 1,
+        asks: &asks,
+        bids: &bids,
+        entry_fee_bps: 5.0,
+        exit_fee_bps: 5.0,
+        beta: 0.65,
+        disloc_bps: 3.0,
+        notional_cap: 50.0,
+        size_step: 0.01,
+        min_base: 0.01,
+        min_notional: 1.0,
+        px_round: &round,
+    };
+    let (plan, why) = cost::plan_lead_lag(&p);
+    assert!(plan.is_none());
+    assert!(
+        matches!(
+            why,
+            SkipReason::InsufficientNetEdge | SkipReason::BelowMinNotional
+        ),
+        "{why:?}"
+    );
+}
+
+#[test]
+fn mark_net_bps_walks_the_real_close_side() {
+    let bids = vec![(99.99, 0.5), (99.90, 10.0)];
+    let asks = vec![(100.01, 10.0)];
+    // Long 1.0 closes on bids: VWAP = (0.5*99.99 + 0.5*99.90)/1 = 99.945 -> -5.5 bps before fees.
+    let m = cost::mark_net_bps(1, 100.0, 1.0, 0.0, 0.0, &bids, &asks);
+    assert!((m + 5.5).abs() < 1e-6, "mark {m}");
+}
+
+// ------------------------------------------------------------------------------------------------
+// signal
+// ------------------------------------------------------------------------------------------------
+
+fn good_ctx() -> EntryCtx {
+    EntryCtx {
+        leader_delta_bps: 10.0,
+        vol_lead_bps: 2.0,
+        leader_retrace_bps: 1.0,
+        follower_delta_bps: 1.0,
+        disloc_bps: 6.0,
+        leader_spread_bps: 1.0,
+        follower_spread_bps: 1.0,
+        leader_fresh: true,
+        follower_fresh: true,
+        empirical_ok: true,
+    }
+}
+
+#[test]
+fn entry_gate_arms_then_goes_after_persistence() {
+    let cfg = base_cfg();
+    let ctx = good_ctx();
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &ctx, 100.0, None),
+        EntryOutcome::Arm
+    );
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &ctx, 100.05, Some(100.0)),
+        EntryOutcome::Arm
+    );
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &ctx, 100.2, Some(100.0)),
+        EntryOutcome::Go
+    );
+}
+
+#[test]
+fn entry_gate_returns_the_exact_skip_reason() {
+    let cfg = base_cfg();
+    let mut c = good_ctx();
+    c.leader_fresh = false;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &c, 100.0, Some(0.0)),
+        EntryOutcome::Skip(SkipReason::StaleLeader)
+    );
+    let mut c = good_ctx();
+    c.follower_spread_bps = 20.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &c, 100.0, Some(0.0)),
+        EntryOutcome::Skip(SkipReason::FollowerSpread)
+    );
+    let mut c = good_ctx();
+    c.empirical_ok = false;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &c, 100.0, Some(0.0)),
+        EntryOutcome::Skip(SkipReason::EmpiricalEdge)
+    );
+    let mut c = good_ctx();
+    c.leader_delta_bps = 3.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &c, 100.0, Some(0.0)),
+        EntryOutcome::Skip(SkipReason::NoImpulse)
+    );
+    let mut c = good_ctx();
+    c.vol_lead_bps = 10.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &c, 100.0, Some(0.0)),
+        EntryOutcome::Skip(SkipReason::LowZScore)
+    );
+    let mut c = good_ctx();
+    c.leader_delta_bps = 100.0; // keep the Z-score gate happy so the volatility gate is the reason
+    c.vol_lead_bps = 50.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &c, 100.0, Some(0.0)),
+        EntryOutcome::Skip(SkipReason::Volatility)
+    );
+    let mut c = good_ctx();
+    c.disloc_bps = 3.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &c, 100.0, Some(0.0)),
+        EntryOutcome::Skip(SkipReason::LowDislocation)
+    );
+    let mut c = good_ctx();
+    c.follower_delta_bps = 5.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &c, 100.0, Some(0.0)),
+        EntryOutcome::Skip(SkipReason::FollowerCaughtUp)
+    );
+    let mut c = good_ctx();
+    c.leader_retrace_bps = 4.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &c, 100.0, Some(0.0)),
+        EntryOutcome::Skip(SkipReason::LeaderRetrace)
+    );
+}
+
+fn pos() -> ActivePosition {
+    ActivePosition {
+        id: 1,
+        follower: VenueId::Hedge,
+        leader: VenueId::Entropy,
+        side: 1,
+        qty: 1.0,
+        entry_px: 100.0,
+        entry_ts: 1_000.0,
+        entry_fee_bps: 0.0,
+        leader_entry_mid: 100.0,
+        leader_peak_mid: 100.1,
+        basis_at_entry_bps: 0.0,
+        expected_move_bps: 10.0,
+        peak_mark_net_bps: 0.0,
+        exit_attempts: 0,
+        last_exit_attempt_ts: 0.0,
+        tau_at_entry_sec: 1.0,
+    }
+}
+
+fn mark(now: f64) -> MarkState {
+    MarkState {
+        now,
+        hold_sec: now - 1_000.0,
+        mark_net_bps: 0.0,
+        disloc_bps: 6.0,
+        leader_pnl_bps: 5.0,
+        leader_retrace_bps: 0.0,
+        leader_stale: false,
+        emergency: false,
+        risk_hard: false,
+        expected_move_bps: 10.0,
+    }
+}
+
+#[test]
+fn exit_priority_is_strict() {
+    let cfg = base_cfg();
+    let p = pos();
+    // P1 beats P3/P4 even with a profitable mark.
+    let mut m = mark(1_001.0);
+    m.mark_net_bps = 20.0;
+    m.emergency = true;
+    assert_eq!(
+        signal::evaluate_exit(&cfg, &p, &m),
+        Some(ExitReason::EmergencyCircuit)
+    );
+    m.emergency = false;
+    m.leader_stale = true;
+    assert_eq!(
+        signal::evaluate_exit(&cfg, &p, &m),
+        Some(ExitReason::LeaderStale)
+    );
+    // P2 reversal beats a profitable mark and the hard stop.
+    m.leader_stale = false;
+    m.leader_pnl_bps = -4.0;
+    assert_eq!(
+        signal::evaluate_exit(&cfg, &p, &m),
+        Some(ExitReason::LeaderReversal)
+    );
+    // P3
+    m.leader_pnl_bps = 5.0;
+    m.mark_net_bps = -9.0;
+    assert_eq!(
+        signal::evaluate_exit(&cfg, &p, &m),
+        Some(ExitReason::AdverseStop)
+    );
+    // P4
+    m.mark_net_bps = 8.0; // target = 0.75 * 10 = 7.5
+    assert_eq!(
+        signal::evaluate_exit(&cfg, &p, &m),
+        Some(ExitReason::TakeProfit)
+    );
+    // P5
+    m.mark_net_bps = 0.0;
+    m.disloc_bps = 6.0;
+    let m5 = MarkState {
+        hold_sec: 11.0,
+        ..m
+    };
+    assert_eq!(
+        signal::evaluate_exit(&cfg, &p, &m5),
+        Some(ExitReason::TimeoutExit)
+    );
+    // no exit
+    let m0 = MarkState {
+        hold_sec: 1.0,
+        mark_net_bps: 0.0,
+        disloc_bps: 6.0,
+        ..mark(1_001.0)
+    };
+    assert_eq!(signal::evaluate_exit(&cfg, &p, &m0), None);
+}
+
+#[test]
+fn disloc_vanish_and_trailing_are_ordered() {
+    let cfg = base_cfg();
+    let mut p = pos();
+    let mut m = mark(1_001.0);
+    m.disloc_bps = 0.2;
+    m.mark_net_bps = 0.5; // below min_tp
+    assert_eq!(
+        signal::evaluate_exit(&cfg, &p, &m),
+        Some(ExitReason::DislocVanish)
+    );
+    // Trailing: peak 5, now 2.5, dislocation still wide so neither TP path fires.
+    p.peak_mark_net_bps = 5.0;
+    m.disloc_bps = 6.0;
+    m.mark_net_bps = 2.5;
+    assert_eq!(
+        signal::evaluate_exit(&cfg, &p, &m),
+        Some(ExitReason::TrailingTP)
+    );
+}
+
+#[test]
+fn price_source_micro_is_size_weighted() {
+    let s = BookSample {
+        ts: 0.0,
+        bid: 100.0,
+        bid_sz: 900.0,
+        ask: 100.1,
+        ask_sz: 100.0,
+    };
+    // A heavy bid is upward pressure: the size-weighted price leans toward the ask.
+    assert!(s.micro() > s.mid());
+    assert!(s.px(PriceSource::Micro) > s.px(PriceSource::Mid));
+}

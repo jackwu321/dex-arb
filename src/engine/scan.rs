@@ -284,6 +284,10 @@ impl Engine {
         if halted {
             return Ok(()); // no telemetry, no poke
         }
+        if self.cfg.borrow().lead_lag.enabled {
+            // Lead-lag owns the evaluation loop in this mode; the legacy 24-gate scan is never run.
+            return self.ll_evaluate().await;
+        }
         let (cooldown, single_leg) = {
             let cfg = self.cfg.borrow();
             (cfg.cooldown_sec, cfg.single_leg.enabled)

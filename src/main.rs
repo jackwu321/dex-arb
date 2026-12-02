@@ -271,6 +271,7 @@ pub struct Hooks {
 /// Everything after the config + logging setup that runs on the single-threaded runtime.
 async fn amain(cfg: config::Config, cli: Cli, mode: RunMode, paths: PathPlan, hooks: Hooks) -> Result<(), StartupError> {
     let Hooks { make_venue, on_engine } = hooks;
+    let ll_enabled = cfg.lead_lag.enabled;
     let (entropy, hedge) = match &make_venue {
         Some(mk) => (mk(VenueId::Entropy, &cfg.entropy, &cfg)?, mk(VenueId::Hedge, &cfg.hedge, &cfg)?),
         None => {
@@ -292,7 +293,12 @@ async fn amain(cfg: config::Config, cli: Cli, mode: RunMode, paths: PathPlan, ho
         (entropy, hedge)
     };
     let eng = Engine::new(cfg, mode, paths, entropy, hedge)?;
-    if mode.is_shadow() && !cli.no_mirror && !cli.record_only {
+    if mode.is_shadow() && ll_enabled {
+        // Lead-lag keeps its own simulated book: never let the live-bot mirror overwrite it with chain
+        // positions (the strategy is standalone in --shadow).
+        log_info!(entropy_arb_rs::logfmt::names::SHADOW, "[SHADOW] lead-lag standalone simulation (mirror disabled)");
+    }
+    if mode.is_shadow() && !cli.no_mirror && !cli.record_only && !ll_enabled {
         if let (Some(t), Some(l)) = (eng.paths.live_trades_csv.clone(), eng.paths.live_lots_json.clone()) {
             let mut mc = MirrorConfig::new(t, l);
             mc.interval_sec = cli.mirror_interval_sec;
@@ -304,7 +310,8 @@ async fn amain(cfg: config::Config, cli: Cli, mode: RunMode, paths: PathPlan, ho
         }
     }
     // SHADOW live-log harness (DESIGN §12.24): midline mirror and/or the mirror guard's live-log input.
-    if mode.is_shadow() && !cli.record_only {
+    // Lead-lag does not use the midline, so the harness is disabled with the mirror.
+    if mode.is_shadow() && !cli.record_only && !ll_enabled {
         let guard_on = eng.mirror_cfg.borrow().as_ref().is_some_and(|m| m.live_guard.is_some());
         if let (true, Some(log)) = (guard_on || !cli.no_mirror_midline, eng.paths.live_console_log.clone()) {
             let h = Harness::new(HarnessConfig::new(log, !cli.no_mirror_midline), &eng.cfg.borrow());

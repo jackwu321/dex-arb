@@ -143,6 +143,23 @@ pub fn enforce(cfg: &mut Config, symbol: &str, limits: &YamlNode) -> Result<Vec<
         out.push(format!("max_order_notional_usd {} -> {}", g(cfg.max_order_notional), g(max_order)));
         cfg.max_order_notional = max_order;
     }
+    // 3b. lead-lag caps (only when the module is enabled; the legacy output is byte-identical otherwise)
+    if cfg.lead_lag.enabled {
+        let daily_stop = get_float(limits, "daily_loss_stop_usd", 50.0)?;
+        let ll = &mut cfg.lead_lag;
+        if ll.max_position_usd > max_pos {
+            out.push(format!("lead_lag.max_position_usd {} -> {}", g(ll.max_position_usd), g(max_pos)));
+            ll.max_position_usd = max_pos;
+        }
+        if ll.max_order_notional_usd > max_order {
+            out.push(format!("lead_lag.max_order_notional_usd {} -> {}", g(ll.max_order_notional_usd), g(max_order)));
+            ll.max_order_notional_usd = max_order;
+        }
+        if ll.daily_loss_stop_usd > daily_stop {
+            out.push(format!("lead_lag.daily_loss_stop_usd {} -> {}", g(ll.daily_loss_stop_usd), g(daily_stop)));
+            ll.daily_loss_stop_usd = daily_stop;
+        }
+    }
     // 4. no-loss exit
     let floor = get_float(limits, "min_exit_edge_bps", 0.5)?;
     if !cfg.no_loss_exit {

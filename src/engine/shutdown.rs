@@ -34,15 +34,20 @@ impl Engine {
         // never cancels); hand them back so `exec_tasks` stays truthful for anyone still looking.
         pending.retain(|h| !h.is_finished());
         self.exec_tasks.borrow_mut().extend(pending);
-        // 2. last chance to repair a one-leg before exit (`live` is always true in this port)
-        match tokio::time::timeout(std::time::Duration::from_secs_f64(10.0), self.maybe_hedge()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                log_warning!(ENGINE, "final hedge on shutdown skipped: %r", PyArg::Repr(e.py_repr()));
-            }
-            Err(_) => {
-                // asyncio.wait_for cancelled the hedge (an in-flight send is dropped = cancelled)
-                log_warning!(ENGINE, "final hedge on shutdown skipped: %r", PyArg::Repr(VenueError::timeout().py_repr()));
+        // 2. last chance to repair a one-leg before exit (`live` is always true in this port), or flatten
+        //    the lead-lag follower position (reduce-only, 10 s budget).
+        if self.cfg.borrow().lead_lag.enabled {
+            self.ll_shutdown_flatten().await;
+        } else {
+            match tokio::time::timeout(std::time::Duration::from_secs_f64(10.0), self.maybe_hedge()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    log_warning!(ENGINE, "final hedge on shutdown skipped: %r", PyArg::Repr(e.py_repr()));
+                }
+                Err(_) => {
+                    // asyncio.wait_for cancelled the hedge (an in-flight send is dropped = cancelled)
+                    log_warning!(ENGINE, "final hedge on shutdown skipped: %r", PyArg::Repr(VenueError::timeout().py_repr()));
+                }
             }
         }
         // 3. feeds stop only now; then cancel every task and wait for them

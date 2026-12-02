@@ -277,8 +277,12 @@ pub trait Venue {
     fn kind(&self) -> VenueKind;
     /// `conf.symbol` (only the `pair ...` log line uses it).
     fn symbol(&self) -> &str;
-    /// `conf.fee_bps` (0.1 / 0.0).
+    /// `conf.fee_bps` (0.1 / 0.0): the taker fee.
     fn fee_bps(&self) -> f64;
+    /// `conf.maker_fee_bps` (default 0.0). v1 sends taker IOC only; kept for the lead-lag cost ledger.
+    fn maker_fee_bps(&self) -> f64 {
+        0.0
+    }
     /// `conf.orders_per_min` (60 / 10).
     fn orders_per_min(&self) -> u32;
     /// `conf.cap_usd` at construction (the engine copies it into `VenueState.cap_usd`).

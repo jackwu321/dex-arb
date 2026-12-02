@@ -102,11 +102,12 @@ impl Engine {
             None => String::new(),
         };
         let markets_ready = self.st.borrow().markets_ready;
-        if no_loss_exit && markets_ready {
+        let ll_enabled = self.cfg.borrow().lead_lag.enabled;
+        if no_loss_exit && markets_ready && !ll_enabled {
             self.lots_sync();
         }
         let lots: Vec<f64> = self.st.borrow().lots.iter().map(|l| l.prem).collect();
-        if no_loss_exit && !lots.is_empty() {
+        if no_loss_exit && !ll_enabled && !lots.is_empty() {
             let mut lo = lots[0];
             let mut hi = lots[0];
             for &p in &lots[1..] {
@@ -137,7 +138,7 @@ impl Engine {
             }
         }
         let st = self.st.borrow();
-        percent_format(
+        let line = percent_format(
             "[status] %s | prem %s bps (band %+.2f..%+.2f) | pos %s net %+.6g | trades %d hedges %d | MTM %s expEdge $%.4f fillEdge $%.4f%s%s",
             &[
                 PyArg::Str(books),
@@ -154,7 +155,12 @@ impl Engine {
                 PyArg::Str(rec),
                 PyArg::Str(if st.halted { " *** HALTED ***".to_string() } else { String::new() }),
             ],
-        )
+        );
+        if ll_enabled {
+            line + &self.ll_status_suffix()
+        } else {
+            line
+        }
     }
     /// `_status_loop()` (engine.py:2612-2656): `sleep(status_interval_sec)` (not stop-aware), `maybe_resume()`,
     /// INFO status line.

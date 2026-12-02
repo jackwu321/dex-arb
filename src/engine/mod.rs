@@ -125,6 +125,10 @@ pub struct PathPlan {
     pub lots_write: PathBuf,
     /// `_lots_init` source (SHADOW: the live bot's lots file, read-only)
     pub lots_read: PathBuf,
+    /// lead-lag trade ledger (`ll-trades-<SYM>.csv` / shadow `ll-trades-rs-<SYM>.csv`)
+    pub ll_trades_csv: PathBuf,
+    /// lead-lag active-position state (`ll-state-<SYM>.json`)
+    pub ll_state_json: PathBuf,
     pub ledger: Ledger,
     /// MinuteRecorder output
     pub recorder_csv: PathBuf,
@@ -184,6 +188,8 @@ impl PathPlan {
                     trades_latency_cols: false,
                     lots_write: lots.clone(),
                     lots_read: lots,
+                    ll_trades_csv: logs_rel.join(format!("ll-trades-{sym}.csv")),
+                    ll_state_json: logs_rel.join(format!("ll-state-{sym}.json")),
                     ledger: Ledger { claim_path: ledger.clone(), read_path: ledger, read_locks: true },
                     recorder_csv: PathBuf::from(&cfg.recorder_csv),
                     midline_seed_csv: PathBuf::from(&cfg.recorder_csv),
@@ -217,6 +223,8 @@ impl PathPlan {
                     trades_latency_cols: true,
                     lots_write: log_dir.join(format!("lots-{sym}.json")),
                     lots_read: live_logs.join(format!("lots-{sym}.json")),
+                    ll_trades_csv: log_dir.join(format!("ll-trades-rs-{sym}.csv")),
+                    ll_state_json: log_dir.join(format!("ll-state-{sym}.json")),
                     ledger: Ledger {
                         claim_path: log_dir.join("margin_claims.json"),
                         read_path: live_logs.join("margin_claims.json"),
@@ -243,6 +251,8 @@ impl PathPlan {
         let mut v = vec![
             self.trades_csv.clone(),
             self.lots_write.clone(),
+            self.ll_trades_csv.clone(),
+            self.ll_state_json.clone(),
             self.ledger.claim_path.clone(),
             self.recorder_csv.clone(),
         ];
@@ -678,6 +688,8 @@ pub struct Engine {
     pub harness: RefCell<Option<crate::shadow::Harness>>,
     /// `--preflight` (Rust only): stop after the key/identity checks and the strict position read.
     pub preflight: std::cell::Cell<bool>,
+    /// Lead-lag runtime state (estimator, active follower position, circuit breakers).
+    pub ll: RefCell<crate::lead_lag::LeadLagState>,
 }
 
 impl Engine {
@@ -706,6 +718,7 @@ impl Engine {
             mirror_cfg: RefCell::new(None),
             harness: RefCell::new(None),
             preflight: std::cell::Cell::new(false),
+            ll: RefCell::new(crate::lead_lag::LeadLagState::new()),
         });
         *eng.me.borrow_mut() = Rc::downgrade(&eng);
         Ok(eng)
@@ -740,6 +753,10 @@ impl Engine {
         Rc::new(move |stamp: FrameStamp| {
             if let Some(eng) = me.upgrade() {
                 eng.st.borrow_mut().last_frame = Some(stamp);
+                // Lead-lag needs every BBO tick; `ll_on_book_update` is a no-op when disabled.
+                if eng.cfg.borrow().lead_lag.enabled {
+                    eng.ll_on_book_update(stamp.venue, stamp.recv_ts);
+                }
                 eng.update_evt.set();
             }
         })

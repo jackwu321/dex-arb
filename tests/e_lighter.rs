@@ -55,6 +55,7 @@ fn conf() -> VenueConf {
         label: "LIGHTER".to_string(),
         symbol: "TKN".to_string(),
         fee_bps: 0.0,
+        maker_fee_bps: 0.0,
         cap_usd: 2450.0,
         orders_per_min: 10,
         hl_dex: String::new(),
