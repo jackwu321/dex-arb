@@ -1280,3 +1280,413 @@ fn shadow_venue_feed_age_comp_walks_post_feed_age_book() {
     });
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ------------------------------------------------------------------------------------------------
+// Milestone 2.4: Exchange-time alignment & latency-aware replay validation
+// ------------------------------------------------------------------------------------------------
+
+/// Replay timestamped `(venue, BookSample)` events in arrival (`recv_ts`) order through
+/// `LeadLagEstimator` + `signal::evaluate_entry` + `cost::plan_lead_lag`.
+fn replay_events_in_recv_order(
+    mut events: Vec<(VenueId, BookSample)>,
+    cfg: &LeadLagConf,
+    entropy_fee_bps: f64,
+    hedge_fee_bps: f64,
+) -> ReplaySummary {
+    events.sort_by(|a, b| a.1.recv_ts.total_cmp(&b.1.recv_ts));
+    let mut est = LeadLagEstimator::new();
+    est.set_fee_bps(entropy_fee_bps, hedge_fee_bps);
+    let source = PriceSource::parse(&cfg.price_source);
+    let mut armed: Option<(f64, i32)> = None;
+    let mut chosen_leader: Option<VenueId> = None;
+    let mut go_signals = 0usize;
+    let mut planned_entries = 0usize;
+    let mut first_plan: Option<LeadLagPlan> = None;
+    let mut skip_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+
+    for &(venue, sample) in &events {
+        est.on_book(venue, sample, cfg);
+        est.maybe_refresh(cfg, sample.recv_ts);
+        let prev_leader = est.stats.leader;
+        let leader = est.choose_leader(cfg, prev_leader);
+        chosen_leader = leader;
+
+        let Some(leader) = leader else {
+            armed = None;
+            *skip_counts.entry(SkipReason::NoLeader.as_str()).or_insert(0) += 1;
+            continue;
+        };
+        let follower = leader.other();
+        let fee = match follower {
+            VenueId::Entropy => entropy_fee_bps,
+            VenueId::Hedge => hedge_fee_bps,
+        };
+        let (Some(ls), Some(fs_s)) = (est.latest(leader), est.latest(follower)) else {
+            continue;
+        };
+        let now_imp = ls.ts - cfg.impulse_window_sec;
+        let (Some(l_prev), Some(f_prev)) = (
+            est.price_at(leader, now_imp, source),
+            est.price_at(follower, now_imp, source),
+        ) else {
+            armed = None;
+            *skip_counts.entry(SkipReason::NoImpulse.as_str()).or_insert(0) += 1;
+            continue;
+        };
+        let raw_delta = (ls.px(source) / l_prev - 1.0) * 1e4;
+        if raw_delta == 0.0 {
+            armed = None;
+            *skip_counts.entry(SkipReason::NoImpulse.as_str()).or_insert(0) += 1;
+            continue;
+        }
+        let side = if raw_delta > 0.0 { 1 } else { -1 };
+        let leader_delta = raw_delta * side as f64;
+        let follower_delta = (fs_s.px(source) / f_prev - 1.0) * 1e4 * side as f64;
+        let extreme = est.extreme_in(leader, now_imp, ls.ts, source, side == 1);
+        let retrace = match extreme {
+            Some(x) => {
+                if side == 1 {
+                    (x - ls.px(source)).max(0.0) / l_prev * 1e4
+                } else {
+                    (ls.px(source) - x).max(0.0) / l_prev * 1e4
+                }
+            }
+            None => 0.0,
+        };
+        let Some(disloc) = est.disloc_bps(leader, side) else {
+            armed = None;
+            *skip_counts.entry(SkipReason::LowDislocation.as_str()).or_insert(0) += 1;
+            continue;
+        };
+        let vol_lead = match leader {
+            VenueId::Entropy => est.stats.vol_entropy_bps,
+            VenueId::Hedge => est.stats.vol_hedge_bps,
+        };
+        let exec_latency_sec = est.exec_latency_sec(follower, cfg);
+        let catchup_lag_sec = est.catchup_lag_sec(leader, cfg);
+        let eff_beta = est.effective_beta(leader, cfg);
+        let expected_remaining_move_bps = eff_beta * disloc;
+        let min_required_move_bps =
+            fs_s.spread_bps() + 2.0 * fee + cfg.latency_slip_buffer_bps + cfg.min_net_edge_bps;
+        let ctx = EntryCtx {
+            leader_delta_bps: leader_delta,
+            vol_lead_bps: vol_lead,
+            leader_retrace_bps: retrace,
+            follower_delta_bps: follower_delta,
+            disloc_bps: disloc,
+            leader_spread_bps: ls.spread_bps(),
+            follower_spread_bps: fs_s.spread_bps(),
+            leader_fresh: true,
+            follower_fresh: true,
+            empirical_ok: !cfg.require_empirical_edge || est.direction_ok(cfg, leader),
+            catchup_lag_sec,
+            exec_latency_sec,
+            expected_remaining_move_bps,
+            min_required_move_bps,
+        };
+        let armed_since = armed.filter(|(_, s)| *s == side).map(|(t, _)| t);
+        match signal::evaluate_entry(cfg, &ctx, sample.recv_ts, armed_since) {
+            EntryOutcome::Skip(why) => {
+                armed = None;
+                *skip_counts.entry(why.as_str()).or_insert(0) += 1;
+            }
+            EntryOutcome::Arm => {
+                if armed_since.is_none() {
+                    armed = Some((sample.recv_ts, side));
+                }
+            }
+            EntryOutcome::Go => {
+                armed = None;
+                go_signals += 1;
+                let asks = [(fs_s.ask, fs_s.ask_sz)];
+                let bids = [(fs_s.bid, fs_s.bid_sz)];
+                let px_round = |px: f64, up: bool| pyfmt::px_round_grid(px, 4, up);
+                let params = CostParams {
+                    cfg,
+                    side,
+                    asks: &asks,
+                    bids: &bids,
+                    entry_fee_bps: fee,
+                    exit_fee_bps: fee,
+                    beta: eff_beta,
+                    disloc_bps: disloc,
+                    notional_cap: cfg.max_order_notional_usd,
+                    size_step: 0.01,
+                    min_base: 0.01,
+                    min_notional: 10.0,
+                    px_round: &px_round,
+                };
+                let (plan, why) = cost::plan_lead_lag(&params);
+                if let Some(p) = plan {
+                    planned_entries += 1;
+                    if first_plan.is_none() {
+                        first_plan = Some(p);
+                    }
+                } else {
+                    *skip_counts.entry(why.as_str()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    if let Some((_, last)) = events.last() {
+        est.refresh(cfg, last.recv_ts);
+        let prev = est.stats.leader;
+        chosen_leader = est.choose_leader(cfg, prev);
+    }
+
+    ReplaySummary {
+        rows_parsed: events.len(),
+        final_stats: est.stats,
+        chosen_leader,
+        go_signals,
+        planned_entries,
+        first_plan,
+        avg_book_rt_cost_bps: 0.0,
+        skip_counts,
+    }
+}
+
+fn make_random_walk_prices(n: usize, seed: u64, amp_bps: f64) -> (Vec<f64>, Vec<f64>) {
+    let mut x = seed;
+    let mut px = 100.0;
+    let mut prices = Vec::with_capacity(n);
+    let mut rets = Vec::with_capacity(n);
+    for _ in 0..n {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let u = ((x >> 33) as f64 / (1u64 << 31) as f64) - 1.0;
+        let r = u * amp_bps;
+        rets.push(r);
+        px *= 1.0 + r / 1e4;
+        prices.push(px);
+    }
+    (prices, rets)
+}
+
+#[test]
+fn replay_2_4a_pure_feed_delay_shift_creates_no_leader_and_no_entries() {
+    let cfg = LeadLagConf {
+        enabled: true,
+        leader_mode: "auto".into(),
+        grid_ms: 250,
+        max_lag_sec: 3.0,
+        stats_window_sec: 120.0,
+        stats_refresh_sec: 5.0,
+        min_grid_samples: 120,
+        min_basis_samples: 30,
+        impulse_window_sec: 1.0,
+        signal_persist_sec: 0.0,
+        min_impulse_bps: 5.0,
+        min_disloc_bps: 4.0,
+        require_empirical_edge: false,
+        ..Default::default()
+    };
+
+    let (mut prices, _) = make_random_walk_prices(400, 12345, 7.0);
+    // Append a sharp +20 bps jump at step 380 identically on BOTH venues at the exact same exchange time.
+    let base = prices[379];
+    for p in &mut prices[380..] {
+        *p = base * 1.0020;
+    }
+
+    let t0 = 1_796_200_000.0;
+    let mut events_ex = Vec::with_capacity(prices.len() * 2);
+    let mut events_recv_only = Vec::with_capacity(prices.len() * 2);
+    for (k, &px) in prices.iter().enumerate() {
+        let ex_t = t0 + k as f64 * 0.25;
+        let hs = 0.00005;
+        // Lighter arrives 3ms late; HL arrives 225ms late, but both carry true exchange time `ex_t`.
+        events_ex.push((
+            VenueId::Hedge,
+            BookSample::new(ex_t + 0.003, Some(ex_t), px * (1.0 - hs), 50.0, px * (1.0 + hs), 50.0),
+        ));
+        events_ex.push((
+            VenueId::Entropy,
+            BookSample::new(ex_t + 0.225, Some(ex_t), px * (1.0 - hs), 50.0, px * (1.0 + hs), 50.0),
+        ));
+        // Control: same arrival times WITHOUT exchange timestamps (legacy recv-time behaviour).
+        events_recv_only.push((
+            VenueId::Hedge,
+            BookSample::new(ex_t + 0.003, None, px * (1.0 - hs), 50.0, px * (1.0 + hs), 50.0),
+        ));
+        events_recv_only.push((
+            VenueId::Entropy,
+            BookSample::new(ex_t + 0.225, None, px * (1.0 - hs), 50.0, px * (1.0 + hs), 50.0),
+        ));
+    }
+
+    let aligned = replay_events_in_recv_order(events_ex, &cfg, 0.9, 0.0);
+    assert_eq!(
+        aligned.chosen_leader, None,
+        "pure 225ms HL feed delay must NOT pick a leader under exchange-time alignment; stats={:?}",
+        aligned.final_stats
+    );
+    assert_eq!(aligned.go_signals, 0, "no signals allowed on pure feed delay");
+    assert_eq!(aligned.planned_entries, 0, "no entries allowed on pure feed delay");
+    assert!((aligned.final_stats.feed_age_entropy_p50_ms - 225.0).abs() < 1.0);
+    assert!((aligned.final_stats.feed_age_hedge_p50_ms - 3.0).abs() < 1.0);
+
+    // Control verifies that without exchange-time alignment, the 225ms delay WOULD create a fake Hedge leader.
+    let unaligned = replay_events_in_recv_order(events_recv_only, &cfg, 0.9, 0.0);
+    assert_eq!(
+        unaligned.chosen_leader,
+        Some(VenueId::Hedge),
+        "control: without ex_ts, 225ms HL feed delay creates a fake Hedge leader; stats={:?}",
+        unaligned.final_stats
+    );
+}
+
+#[test]
+fn replay_2_4b_true_one_second_exchange_lag_still_trades() {
+    let cfg = LeadLagConf {
+        enabled: true,
+        leader_mode: "auto".into(),
+        grid_ms: 250,
+        max_lag_sec: 3.0,
+        stats_window_sec: 120.0,
+        stats_refresh_sec: 5.0,
+        min_grid_samples: 120,
+        min_basis_samples: 30,
+        impulse_window_sec: 1.0,
+        signal_persist_sec: 0.0,
+        min_impulse_bps: 5.0,
+        min_impulse_zscore: 1.0,
+        min_disloc_bps: 4.0,
+        min_net_edge_bps: 2.0,
+        entropy_order_latency_ms: 150.0,
+        hedge_order_latency_ms: 305.0,
+        require_empirical_edge: false,
+        ..Default::default()
+    };
+
+    // Lighter leads HL by a TRUE 1.0 s (4 steps @ 250ms) in exchange time, plus 225ms HL feed delay.
+    // exec_latency on HL = 225ms + 150ms = 375ms < 1000ms catch-up lag -> must trade!
+    let (mut h_prices, rets) = make_random_walk_prices(360, 54321, 5.0);
+    let mut e_prices = Vec::with_capacity(400);
+    let mut px = 100.0;
+    for k in 0..360 {
+        let r = if k >= 4 { rets[k - 4] } else { 0.0 };
+        px *= 1.0 + r / 1e4;
+        e_prices.push(px);
+    }
+    // Append a clean +20 bps impulse on Lighter at step 360; HL follows 4 steps (1.0s) later.
+    let h_last = *h_prices.last().unwrap();
+    let e_last = *e_prices.last().unwrap();
+    for step in 0..16 {
+        h_prices.push(h_last * 1.0020);
+        if step < 4 {
+            e_prices.push(e_last);
+        } else {
+            e_prices.push(e_last * 1.0020);
+        }
+    }
+
+    let t0 = 1_796_200_000.0;
+    let hs = 0.00005;
+    let mut events = Vec::with_capacity(h_prices.len() * 2);
+    for k in 0..h_prices.len() {
+        let ex_t = t0 + k as f64 * 0.25;
+        let hp = h_prices[k];
+        let ep = e_prices[k];
+        events.push((
+            VenueId::Hedge,
+            BookSample::new(ex_t + 0.003, Some(ex_t), hp * (1.0 - hs), 50.0, hp * (1.0 + hs), 50.0),
+        ));
+        events.push((
+            VenueId::Entropy,
+            BookSample::new(ex_t + 0.225, Some(ex_t), ep * (1.0 - hs), 50.0, ep * (1.0 + hs), 50.0),
+        ));
+    }
+
+    let summary = replay_events_in_recv_order(events, &cfg, 0.9, 0.0);
+    assert_eq!(
+        summary.chosen_leader,
+        Some(VenueId::Hedge),
+        "true 1s Lighter lead must be detected; stats={:?}",
+        summary.final_stats
+    );
+    assert!(
+        (summary.final_stats.lag_he_sec - 1.0).abs() < 0.3,
+        "lag_he_sec={}",
+        summary.final_stats.lag_he_sec
+    );
+    assert!(
+        summary.planned_entries >= 1,
+        "true 1s lag (> 375ms exec_latency) must produce >=1 planned entry; skips={:?}",
+        summary.skip_counts
+    );
+}
+
+#[test]
+fn replay_2_4c_catchup_lag_below_exec_latency_skips_with_latency_too_high() {
+    let cfg = LeadLagConf {
+        enabled: true,
+        leader_mode: "auto".into(),
+        grid_ms: 250,
+        max_lag_sec: 3.0,
+        stats_window_sec: 120.0,
+        stats_refresh_sec: 5.0,
+        min_grid_samples: 120,
+        min_basis_samples: 30,
+        impulse_window_sec: 1.0,
+        signal_persist_sec: 0.0,
+        min_impulse_bps: 5.0,
+        min_impulse_zscore: 1.0,
+        min_disloc_bps: 4.0,
+        min_net_edge_bps: 2.0,
+        entropy_order_latency_ms: 150.0,
+        hedge_order_latency_ms: 305.0,
+        require_empirical_edge: false,
+        ..Default::default()
+    };
+
+    // Lighter leads HL by only 250ms (1 grid step) in exchange time, while HL exec_latency = 225 + 150 = 375ms.
+    // Because catch-up lag (250ms) <= exec_latency (375ms), every qualifying impulse must skip with LatencyTooHigh!
+    let (mut h_prices, rets) = make_random_walk_prices(360, 99991, 5.0);
+    let mut e_prices = Vec::with_capacity(380);
+    let mut px = 100.0;
+    for k in 0..360 {
+        let r = if k >= 1 { rets[k - 1] } else { 0.0 };
+        px *= 1.0 + r / 1e4;
+        e_prices.push(px);
+    }
+    let h_last = *h_prices.last().unwrap();
+    let e_last = *e_prices.last().unwrap();
+    for step in 0..12 {
+        h_prices.push(h_last * 1.0020);
+        if step < 1 {
+            e_prices.push(e_last);
+        } else {
+            e_prices.push(e_last * 1.0020);
+        }
+    }
+
+    let t0 = 1_796_200_000.0;
+    let hs = 0.00005;
+    let mut events = Vec::with_capacity(h_prices.len() * 2);
+    for k in 0..h_prices.len() {
+        let ex_t = t0 + k as f64 * 0.25;
+        let hp = h_prices[k];
+        let ep = e_prices[k];
+        events.push((
+            VenueId::Hedge,
+            BookSample::new(ex_t + 0.003, Some(ex_t), hp * (1.0 - hs), 50.0, hp * (1.0 + hs), 50.0),
+        ));
+        events.push((
+            VenueId::Entropy,
+            BookSample::new(ex_t + 0.225, Some(ex_t), ep * (1.0 - hs), 50.0, ep * (1.0 + hs), 50.0),
+        ));
+    }
+
+    let summary = replay_events_in_recv_order(events, &cfg, 0.9, 0.0);
+    assert_eq!(summary.chosen_leader, Some(VenueId::Hedge));
+    assert!((summary.final_stats.lag_he_sec - 0.25).abs() < 0.05, "lag_he={}", summary.final_stats.lag_he_sec);
+    assert_eq!(summary.planned_entries, 0, "must not trade when catch-up lag < exec_latency");
+    assert!(
+        summary.skip_counts.get(SkipReason::LatencyTooHigh.as_str()).copied().unwrap_or(0) >= 1,
+        "expected latency_too_high skip; skips={:?}",
+        summary.skip_counts
+    );
+}
