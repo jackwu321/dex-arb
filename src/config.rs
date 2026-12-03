@@ -1718,6 +1718,11 @@ pub fn load_config(
             ))
             .into());
         }
+    } else if band_min_bps.is_some() {
+        return Err(ConfigError(
+            "'thresholds.band_min_bps' requires thresholds.band_k / band_min_bps 需要启用 band_k".into(),
+        )
+        .into());
     }
     // PY-QUIRK: config.md §8.10 — NaN passes `upper <= 0` (comparison is False).
     if !lead_lag_enabled && (upper <= 0.0 || lower <= 0.0) {
