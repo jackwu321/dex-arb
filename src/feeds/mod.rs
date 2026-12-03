@@ -255,7 +255,11 @@ impl WsTransport for TungsteniteTransport {
                                 Err(e) => Err(FeedError(e.to_string())),
                             };
                         }
-                        Some(Ok(Message::Ping(_))) => continue, // tungstenite queues the pong itself
+                        Some(Ok(Message::Ping(_))) => {
+                            // tungstenite queues the pong on read; flush promptly so quiet feeds don't delay peer keepalive
+                            let _ = self.ws.flush().await;
+                            continue;
+                        }
                         Some(Ok(Message::Pong(_))) => {
                             if let Some(sent) = self.ping_sent_at.take() {
                                 // websockets: sleep(ping_interval - latency) after the pong
@@ -286,13 +290,16 @@ impl WsTransport for TungsteniteTransport {
                 _ = tokio::time::sleep_until(ping_due), if !waiting_pong => {
                     self.ping_seq = self.ping_seq.wrapping_add(1);
                     let payload = tokio_tungstenite::tungstenite::Bytes::from(self.ping_seq.to_be_bytes().to_vec());
-                    let now = Instant::now();
-                    self.ping_sent_at = Some(now);
-                    self.pong_deadline = Some(now + self.timing.ping_timeout);
+                    // Arm pong_deadline ONLY after the ping is actually sent: callers (HlBookFeed 5s app-ping,
+                    // LighterAccountFeed 1s timeout) cancel `recv()` regularly; arming before `.await` could
+                    // leave a phantom deadline when cancelled mid-send -> spurious 1011 keepalive timeout.
                     if let Err(e) = self.ws.send(Message::Ping(payload)).await {
                         self.closed = true;
                         return Err(FeedError(e.to_string()));
                     }
+                    let now = Instant::now();
+                    self.ping_sent_at = Some(now);
+                    self.pong_deadline = Some(now + self.timing.ping_timeout);
                 }
                 _ = tokio::time::sleep_until(pong_deadline.unwrap_or(ping_due)), if waiting_pong => {
                     // websockets keepalive (asyncio/connection.py `keepalive`): `protocol.fail(1011,
