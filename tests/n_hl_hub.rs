@@ -178,6 +178,7 @@ fn loopback_hub_multiplexes_two_clients_over_one_upstream_and_replays_cached_fra
             ping_sec: 30.0,
             data_timeout_sec: 0.0,
             status_interval_sec: 0.0,
+            close_clients_on_upstream_disconnect: false,
         };
         let hub = BoundHub::bind("127.0.0.1:0", cfg, conn).await.unwrap();
         let url = format!("ws://{}", hub.local_addr);
@@ -224,6 +225,52 @@ fn loopback_hub_multiplexes_two_clients_over_one_upstream_and_replays_cached_fra
         let f2b = tokio::time::timeout(Duration::from_secs(2), c2.next()).await.unwrap().unwrap().unwrap();
         assert_eq!(f1b.into_text().unwrap().as_str(), raw_l2_2);
         assert_eq!(f2b.into_text().unwrap().as_str(), raw_l2_2);
+
+        stop.set();
+        let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;
+    });
+}
+
+#[test]
+fn loopback_hub_closes_affected_clients_on_upstream_disconnect_when_enabled() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let (up_tx, up_rx) = mpsc::unbounded_channel();
+        let connects = Rc::new(RefCell::new(0usize));
+        let sent = Rc::new(RefCell::new(Vec::<String>::new()));
+        let conn: Rc<dyn WsConnector> = Rc::new(FakeUpstreamConnector {
+            connects: Rc::clone(&connects),
+            sent: Rc::clone(&sent),
+            rxs: RefCell::new(vec![up_rx]),
+        });
+
+        let cfg = HubConfig {
+            upstream_url: "wss://fake.local/ws".to_string(),
+            upstream_sockets: 1,
+            ping_sec: 30.0,
+            data_timeout_sec: 0.0,
+            status_interval_sec: 0.0,
+            close_clients_on_upstream_disconnect: true,
+        };
+        let hub = BoundHub::bind("127.0.0.1:0", cfg, conn).await.unwrap();
+        let url = format!("ws://{}", hub.local_addr);
+        let stop = Event::new();
+        let hub_task = tokio::task::spawn_local(hub.run(Rc::clone(&stop)));
+
+        let (mut c1, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+        c1.send(Message::text(subscribe_l2book("xyz:NVDA"))).await.unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(2), c1.next()).await.unwrap().unwrap().unwrap();
+        assert!(ack.into_text().unwrap().contains("subscriptionResponse"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Simulate upstream error -> hub must close affected client so engine reconnects explicitly.
+        up_tx.send(Err(FeedError("upstream reset".to_string()))).unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(2), c1.next()).await.unwrap();
+        assert!(
+            matches!(closed, None | Some(Ok(Message::Close(_))) | Some(Err(_))),
+            "expected downstream close after upstream disconnect, got {closed:?}"
+        );
 
         stop.set();
         let _ = tokio::time::timeout(Duration::from_secs(2), hub_task).await;

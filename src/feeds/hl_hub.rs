@@ -319,6 +319,17 @@ impl HubRouter {
         out.sort();
         out
     }
+
+    /// All clients currently subscribed to at least one key assigned to `shard`.
+    pub fn shard_clients(&self, shard: usize) -> Vec<ClientId> {
+        let mut out = BTreeSet::new();
+        for (k, cids) in &self.subs {
+            if self.shard_for(k) == shard {
+                out.extend(cids.iter().copied());
+            }
+        }
+        out.into_iter().collect()
+    }
 }
 
 /// Configuration for running the local HL feed hub server.
@@ -329,6 +340,9 @@ pub struct HubConfig {
     pub ping_sec: f64,
     pub data_timeout_sec: f64,
     pub status_interval_sec: f64,
+    /// When true, close downstream clients subscribed to a shard when that shard's upstream
+    /// connection drops, forcing engines to mark `book.ready = false` and reconnect explicitly.
+    pub close_clients_on_upstream_disconnect: bool,
 }
 
 impl Default for HubConfig {
@@ -339,6 +353,7 @@ impl Default for HubConfig {
             ping_sec: 5.0,
             data_timeout_sec: 60.0,
             status_interval_sec: 60.0,
+            close_clients_on_upstream_disconnect: false,
         }
     }
 }
@@ -783,20 +798,31 @@ async fn run_upstream_shard(
         }
 
         ws.close().await;
-        {
+        let reason = send_err.as_deref().unwrap_or("clean close");
+        let (active_subs, affected_clients) = {
             let mut st = shared.borrow_mut();
             st.shard_connected[shard_id] = false;
             st.router.on_upstream_disconnect(shard_id);
-        }
-        if let Some(err) = send_err {
-            log_warning!(
-                FEEDS,
-                "[HL-HUB/shard-%d] upstream error: %s — reconnect in %.0fs",
-                shard_id as i64,
-                err.as_str(),
-                backoff.current
-            );
-        }
+            let subs = st.router.shard_subscriptions(shard_id).len();
+            let affected = st.router.shard_clients(shard_id);
+            if cfg.close_clients_on_upstream_disconnect {
+                for &cid in &affected {
+                    // Dropping the sender causes `handle_client` to close the downstream WS cleanly.
+                    st.client_txs.remove(&cid);
+                }
+            }
+            (subs, affected.len())
+        };
+        log_warning!(
+            FEEDS,
+            "[HL-HUB/shard-%d] upstream disconnected (%s): cleared cached snapshots for %d subs (%d clients affected, close_clients=%s) — reconnect in %.0fs",
+            shard_id as i64,
+            reason,
+            active_subs as i64,
+            affected_clients as i64,
+            if cfg.close_clients_on_upstream_disconnect { "true" } else { "false" },
+            backoff.current
+        );
         if stop.is_set() {
             return;
         }

@@ -36,6 +36,9 @@ struct Cli {
     /// Periodic status log interval in seconds (0 = disabled).
     #[arg(long, default_value_t = 60.0)]
     status_interval_sec: f64,
+    /// Close affected downstream clients when their upstream shard disconnects so engines reconnect explicitly.
+    #[arg(long)]
+    close_clients_on_upstream_disconnect: bool,
     /// Log level (DEBUG, INFO, WARNING, ERROR).
     #[arg(long, default_value = "INFO")]
     log_level: String,
@@ -87,6 +90,7 @@ fn main() -> ExitCode {
         ping_sec: cli.ping_sec,
         data_timeout_sec: cli.data_timeout_sec,
         status_interval_sec: cli.status_interval_sec,
+        close_clients_on_upstream_disconnect: cli.close_clients_on_upstream_disconnect,
     };
     let local = tokio::task::LocalSet::new();
     let res: Result<(), String> = local.block_on(&rt, async move {
