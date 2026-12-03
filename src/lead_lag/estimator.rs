@@ -264,10 +264,19 @@ impl LeadLagEstimator {
     }
 
     /// Effective execution latency (seconds) for an order sent to `follower`:
-    /// `measured follower feed-age p50 + configured order_latency`.
+    /// `effective follower feed-age + configured order_latency`.
+    /// Until at least `cfg.min_feed_age_samples` exchange-stamped observations exist for
+    /// `follower`, falls back to `cfg.feed_age_prior_ms(follower)` so cold-start latency is never
+    /// underestimated; once warm, uses the measured rolling p50.
     pub fn exec_latency_sec(&self, follower: VenueId, cfg: &LeadLagConf) -> f64 {
-        let feed_age_sec = self.feed_age_p50_ms(follower).unwrap_or(0.0) / 1000.0;
-        feed_age_sec + cfg.order_latency_sec(follower)
+        let min_samples = cfg.min_feed_age_samples.max(1) as usize;
+        let feed_age_ms = if self.feed_age_ms[follower.idx()].len() >= min_samples {
+            self.feed_age_p50_ms(follower)
+                .unwrap_or_else(|| cfg.feed_age_prior_ms(follower))
+        } else {
+            cfg.feed_age_prior_ms(follower)
+        };
+        (feed_age_ms / 1000.0) + cfg.order_latency_sec(follower)
     }
 
     /// Estimated exchange-time catch-up lag (seconds) for `leader -> follower`.

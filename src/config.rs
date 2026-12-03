@@ -270,6 +270,12 @@ pub struct LeadLagConf {
     pub entropy_order_latency_ms: f64,
     /// Expected order-to-fill latency (ms) when Hedge (Lighter) is the follower (Tokyo default 305ms).
     pub hedge_order_latency_ms: f64,
+    /// Cold-start prior feed age (ms) for Entropy (HL/XYZ) until `min_feed_age_samples` arrive (Tokyo default 225ms).
+    pub entropy_feed_age_prior_ms: f64,
+    /// Cold-start prior feed age (ms) for Hedge (Lighter) until `min_feed_age_samples` arrive (Tokyo default 5ms).
+    pub hedge_feed_age_prior_ms: f64,
+    /// Minimum exchange-stamped feed-age samples before switching from prior to measured p50 (default 50).
+    pub min_feed_age_samples: i64,
     /// Max exchange-time age (ms) of the leader's latest sample (0 = off; Tokyo default 1500ms).
     pub max_leader_ex_age_ms: f64,
     /// Max exchange-time age (ms) of the follower's latest sample (0 = off; Tokyo default 1500ms).
@@ -345,6 +351,9 @@ impl Default for LeadLagConf {
             latency_slip_buffer_bps: 1.0,
             entropy_order_latency_ms: 150.0,
             hedge_order_latency_ms: 305.0,
+            entropy_feed_age_prior_ms: 225.0,
+            hedge_feed_age_prior_ms: 5.0,
+            min_feed_age_samples: 50,
             max_leader_ex_age_ms: 1500.0,
             max_follower_ex_age_ms: 1500.0,
             entry_slippage_bps: 2.0,
@@ -391,6 +400,16 @@ impl LeadLagConf {
             crate::venue::VenueId::Hedge => self.hedge_order_latency_ms,
         };
         ms.max(0.0) / 1000.0
+    }
+
+    /// Cold-start prior feed age (ms) used for `follower` until `min_feed_age_samples`
+    /// exchange-stamped observations have been collected.
+    pub fn feed_age_prior_ms(&self, follower: crate::venue::VenueId) -> f64 {
+        let ms = match follower {
+            crate::venue::VenueId::Entropy => self.entropy_feed_age_prior_ms,
+            crate::venue::VenueId::Hedge => self.hedge_feed_age_prior_ms,
+        };
+        ms.max(0.0)
     }
 }
 
@@ -2268,6 +2287,11 @@ pub fn lead_lag_conf(section: Option<&YamlNode>) -> Result<LeadLagConf, ConfigEr
             "latency_slip_buffer_bps" => c.latency_slip_buffer_bps = f()?,
             "entropy_order_latency_ms" => c.entropy_order_latency_ms = f()?,
             "hedge_order_latency_ms" => c.hedge_order_latency_ms = f()?,
+            "entropy_feed_age_prior_ms" => c.entropy_feed_age_prior_ms = f()?,
+            "hedge_feed_age_prior_ms" => c.hedge_feed_age_prior_ms = f()?,
+            "min_feed_age_samples" => {
+                c.min_feed_age_samples = v.py_int().map_err(|e| ConfigError(format!("{k}: {e}")))?
+            }
             "max_leader_ex_age_ms" => c.max_leader_ex_age_ms = f()?,
             "max_follower_ex_age_ms" => c.max_follower_ex_age_ms = f()?,
             "entry_slippage_bps" => c.entry_slippage_bps = f()?,
@@ -2434,18 +2458,20 @@ pub fn lead_lag_conf(section: Option<&YamlNode>) -> Result<LeadLagConf, ConfigEr
     }
     if !(c.entropy_order_latency_ms >= 0.0
         && c.hedge_order_latency_ms >= 0.0
+        && c.entropy_feed_age_prior_ms >= 0.0
+        && c.hedge_feed_age_prior_ms >= 0.0
         && c.max_leader_ex_age_ms >= 0.0
         && c.max_follower_ex_age_ms >= 0.0)
     {
         return Err(ConfigError(
-            "lead_lag: order_latency_ms and max_*_ex_age_ms must be >= 0".into(),
+            "lead_lag: order_latency_ms, feed_age_prior_ms and max_*_ex_age_ms must be >= 0".into(),
         ));
     }
     if c.min_grid_samples < 1 || c.min_basis_samples < 1 || c.min_impulse_samples < 1
-        || c.empirical_max_events < 1
+        || c.empirical_max_events < 1 || c.min_feed_age_samples < 1
     {
         return Err(ConfigError(
-            "lead_lag: min_grid_samples, min_basis_samples, min_impulse_samples and empirical_max_events must be >= 1".into(),
+            "lead_lag: min_grid_samples, min_basis_samples, min_impulse_samples, empirical_max_events and min_feed_age_samples must be >= 1".into(),
         ));
     }
     Ok(c)

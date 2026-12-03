@@ -741,3 +741,60 @@ fn latency_aware_entry_gates_and_empirical_post_latency_capture() {
     assert!(est.stats.beta < 0.05, "catch-up at 200ms < 375ms exec_latency must yield ~0 post-latency beta, got {}", est.stats.beta);
     assert_eq!(est.stats.hit_rate, 0.0, "catch-up before exec_latency must not count as a hit");
 }
+
+#[test]
+fn feed_age_priors_apply_until_min_feed_age_samples_then_switch_to_measured_p50() {
+    let cfg = base_cfg();
+    assert_eq!(cfg.entropy_feed_age_prior_ms, 225.0);
+    assert_eq!(cfg.hedge_feed_age_prior_ms, 5.0);
+    assert_eq!(cfg.min_feed_age_samples, 50);
+
+    let mut est = LeadLagEstimator::new();
+    // 0 samples: uses configured priors (Entropy: 225 + 150 = 375ms, Hedge: 5 + 305 = 310ms).
+    assert!((est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.375).abs() < 1e-9);
+    assert!((est.exec_latency_sec(VenueId::Hedge, &cfg) - 0.310).abs() < 1e-9);
+
+    // 49 samples (< min_feed_age_samples = 50) at 100ms on Entropy: still uses 225ms prior.
+    let t0 = 1_700_000_000.0;
+    for k in 0..49 {
+        let t = t0 + k as f64 * 0.2;
+        est.on_book(
+            VenueId::Entropy,
+            BookSample::new(t + 0.100, Some(t), 99.99, 50.0, 100.01, 50.0),
+            &cfg,
+        );
+    }
+    assert!(
+        (est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.375).abs() < 1e-9,
+        "below min_feed_age_samples must keep prior, got {}",
+        est.exec_latency_sec(VenueId::Entropy, &cfg)
+    );
+
+    // 50th sample arrives at 100ms -> switches to measured p50 (100 + 150 = 250ms).
+    let t50 = t0 + 49.0 * 0.2;
+    est.on_book(
+        VenueId::Entropy,
+        BookSample::new(t50 + 0.100, Some(t50), 99.99, 50.0, 100.01, 50.0),
+        &cfg,
+    );
+    assert!(
+        (est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.250).abs() < 1e-5,
+        "at min_feed_age_samples must switch to measured p50, got {}",
+        est.exec_latency_sec(VenueId::Entropy, &cfg)
+    );
+    // Hedge still has 0 samples -> still uses 5ms prior (5 + 305 = 310ms).
+    assert!((est.exec_latency_sec(VenueId::Hedge, &cfg) - 0.310).abs() < 1e-9);
+
+    // Config validation rejects negative priors and min_feed_age_samples < 1.
+    for bad in [
+        "lead_lag:\n  enabled: true\n  entropy_feed_age_prior_ms: -1\n",
+        "lead_lag:\n  enabled: true\n  hedge_feed_age_prior_ms: -5\n",
+        "lead_lag:\n  enabled: true\n  min_feed_age_samples: 0\n",
+    ] {
+        let root = entropy_arb_rs::config::parse_yaml_py(bad).unwrap();
+        assert!(
+            entropy_arb_rs::config::lead_lag_conf(root.get("lead_lag")).is_err(),
+            "expected error for:\n{bad}"
+        );
+    }
+}

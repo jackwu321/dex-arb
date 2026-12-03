@@ -55,6 +55,9 @@ lead_lag:
   latency_slip_buffer_bps: 1.0      # adverse-selection/latency buffer (bps)
   entropy_order_latency_ms: 150.0   # follower order-to-fill latency on HL/XYZ (Tokyo default ~150ms)
   hedge_order_latency_ms: 305.0     # follower order-to-fill latency on Lighter (Tokyo ~300ms delay + 5ms RTT)
+  entropy_feed_age_prior_ms: 225.0  # cold-start feed-age prior on HL/XYZ until min_feed_age_samples arrive
+  hedge_feed_age_prior_ms: 5.0      # cold-start feed-age prior on Lighter until min_feed_age_samples arrive
+  min_feed_age_samples: 50          # samples required before switching from feed-age prior to measured p50
   max_leader_ex_age_ms: 1500.0      # max leader exchange-time age (HL p90 ~300ms is normal)
   max_follower_ex_age_ms: 1500.0    # max follower exchange-time age
   entry_slippage_bps: 2.0           # extra IOC slippage, still clamped by the economic limit
