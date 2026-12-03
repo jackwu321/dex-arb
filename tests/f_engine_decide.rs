@@ -250,6 +250,7 @@ fn make_cfg(midline: f64, upper: f64, lower: f64, quiet: f64, dir: &std::path::P
         close_bps: None,
         band_k: None,
         band_window_h: 24.0,
+        band_min_bps: None,
         band_max_bps: 40.0,
         take_fraction: 0.5,
         max_order_notional: 500.0,
@@ -1006,6 +1007,60 @@ fn test_rolling_band_clamps_floor_and_cap_and_rearms() {
         t.eng.refresh_band(n);
         assert_eq!((t.eng.cfg.borrow().upper_bps, t.eng.cfg.borrow().lower_bps), (40.0, 40.0));
         assert_eq!(t.eng.st.borrow().armed, [None, None]); // moved: re-armed
+    })
+}
+
+#[test]
+fn test_rolling_band_narrows_to_band_min_bps() {
+    run(|| async {
+        // Configured band 15/15 with band_min_bps = 6 allows narrowing below 15 down to 6.
+        let t = make_engine_with(0.0, 15.0, 15.0, 0.0, |c| {
+            c.band_k = Some(1.0);
+            c.band_window_h = 2.0;
+            c.band_min_bps = Some(6.0);
+            c.band_max_bps = 40.0;
+            c.midline_window_h = 12.0;
+        });
+        let n = now();
+        // Partial window (< 90% of 120 min = 108) keeps configured band 15.
+        push_dev(&t, (1..=100).rev().map(|i| n - 60.0 * i as f64), 8.0);
+        t.eng.refresh_band(n);
+        assert_eq!((t.eng.cfg.borrow().upper_bps, t.eng.cfg.borrow().lower_bps), (15.0, 15.0));
+
+        // Full window with med_dev = 10 narrows from 15 to 10 and re-arms.
+        t.eng.st.borrow_mut().dev_hist.clear();
+        t.eng.st.borrow_mut().armed = [Some(n), Some(n)];
+        push_dev(&t, (1..=120).rev().map(|i| n - 60.0 * i as f64), 10.0);
+        msgs();
+        t.eng.refresh_band(n);
+        assert_eq!((t.eng.cfg.borrow().upper_bps, t.eng.cfg.borrow().lower_bps), (10.0, 10.0));
+        assert_eq!(t.eng.st.borrow().armed, [None, None]);
+        assert!(has(&msgs(), "[BAND] +15.00/+15.00 -> +10.00/+10.00 bps (1 x median|dev| 10.00 over 120 min, floor 6/6, cap 40)"));
+
+        // Calmer than band_min_bps clamps at 6.0 (not below 6).
+        t.eng.st.borrow_mut().dev_hist.clear();
+        push_dev(&t, (1..=120).rev().map(|i| n - 60.0 * i as f64), 3.0);
+        t.eng.refresh_band(n + 60.0);
+        assert_eq!((t.eng.cfg.borrow().upper_bps, t.eng.cfg.borrow().lower_bps), (6.0, 6.0));
+        approx(t.eng.eff_threshold(H, E), 6.0, 1e-12);
+
+        // Wild volatility still widens up to band_max_bps = 40.0.
+        t.eng.st.borrow_mut().dev_hist.clear();
+        push_dev(&t, (1..=120).rev().map(|i| n - 60.0 * i as f64), 60.0);
+        t.eng.refresh_band(n + 120.0);
+        assert_eq!((t.eng.cfg.borrow().upper_bps, t.eng.cfg.borrow().lower_bps), (40.0, 40.0));
+
+        // Without band_min_bps (None): floor stays at configured 15.0 (unchanged behaviour).
+        let legacy = make_engine_with(0.0, 15.0, 15.0, 0.0, |c| {
+            c.band_k = Some(1.0);
+            c.band_window_h = 2.0;
+            c.band_min_bps = None;
+            c.band_max_bps = 40.0;
+            c.midline_window_h = 12.0;
+        });
+        push_dev(&legacy, (1..=120).rev().map(|i| n - 60.0 * i as f64), 3.0);
+        legacy.eng.refresh_band(n);
+        assert_eq!((legacy.eng.cfg.borrow().upper_bps, legacy.eng.cfg.borrow().lower_bps), (15.0, 15.0));
     })
 }
 

@@ -392,9 +392,11 @@ pub struct Config {
     pub midline_buy_bps: f64,
     pub close_bps: Option<f64>,
     /// Rolling band (config.py:164-167): upper = lower = band_k x median |premium - midline| over
-    /// `band_window_h`, clamped to [configured band, `band_max_bps`]. None = fixed band.
+    /// `band_window_h`, clamped to [`band_min_bps` (or configured band if None), `band_max_bps`].
+    /// None = fixed band.
     pub band_k: Option<f64>,
     pub band_window_h: f64,
+    pub band_min_bps: Option<f64>,
     pub band_max_bps: f64,
     // sizing
     pub take_fraction: f64,
@@ -1203,6 +1205,7 @@ static SCHEMA: &[(&str, &[(&str, SchemaType)])] = &[
             ("close_bps", F),
             ("band_k", F),
             ("band_window_h", F),
+            ("band_min_bps", F),
             ("band_max_bps", F),
             ("no_loss_exit", B),
             ("exit_min_edge_bps", F),
@@ -1671,6 +1674,10 @@ pub fn load_config(
         _ => None,
     };
     let band_window_h = thr_get_f("band_window_h", 24.0)?;
+    let band_min_bps = match thr.get("band_min_bps") {
+        Some(n) if *n != YamlNode::Null => Some(n.py_float().map_err(other)?),
+        _ => None,
+    };
     let band_max_bps = thr_get_f("band_max_bps", 40.0)?;
     if let Some(bk) = band_k {
         // config.py:472-485: a rolling band that can never move is a typo, not a setting
@@ -1689,7 +1696,22 @@ pub fn load_config(
         if thr_get_b("dual_track", false) {
             return Err(ConfigError("'thresholds.band_k' cannot be combined with dual_track / 滚动带宽不能与 dual_track 同用".into()).into());
         }
-        if band_max_bps < crate::sizing::py_max(upper, lower) {
+        if let Some(bmin) = band_min_bps {
+            if bmin <= 0.0 {
+                return Err(ConfigError(
+                    "'thresholds.band_min_bps' must be > 0 / 必须大于 0".into(),
+                )
+                .into());
+            }
+            if band_max_bps < bmin {
+                return Err(ConfigError(format!(
+                    "'thresholds.band_max_bps' ({}) is below band_min_bps ({}) / band_max_bps 不能小于 band_min_bps",
+                    crate::pyfmt::fmt_g(band_max_bps, 6),
+                    crate::pyfmt::fmt_g(bmin, 6),
+                ))
+                .into());
+            }
+        } else if band_max_bps < crate::sizing::py_max(upper, lower) {
             return Err(ConfigError(format!(
                 "'thresholds.band_max_bps' ({}) is below the configured band / band_max_bps 不能小于 upper_bps/lower_bps",
                 crate::pyfmt::fmt_g(band_max_bps, 6)
@@ -1878,6 +1900,7 @@ pub fn load_config(
         close_bps,
         band_k,
         band_window_h,
+        band_min_bps,
         band_max_bps,
         take_fraction,
         max_order_notional: get_f(&raw, "sizing", "max_order_notional_usd", 500.0)?,

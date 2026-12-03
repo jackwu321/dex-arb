@@ -612,6 +612,7 @@ mod lots_handoff {
             close_bps: None,
             band_k: None,
             band_window_h: 24.0,
+            band_min_bps: None,
             band_max_bps: 40.0,
             take_fraction: 0.5,
             max_order_notional: 500.0,

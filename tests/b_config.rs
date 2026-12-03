@@ -259,12 +259,35 @@ fn test_rolling_band_config_validation() {
         assert_eq!(config_err(&format!("{base}{extra}")), msg);
     }
     let cfg = load_ok(&format!("{base}  band_k: 1.0\n  midline_window_h: 12\n"));
-    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_max_bps), (Some(1.0), 24.0, 40.0));
-    // band_k absent: band_window_h / band_max_bps are read but inert
-    let cfg = load_ok(&format!("{base}  band_window_h: 6\n  band_max_bps: 0.5\n"));
-    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_max_bps), (None, 6.0, 0.5));
+    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_min_bps, cfg.band_max_bps), (Some(1.0), 24.0, None, 40.0));
+    // band_k absent: band_window_h / band_min_bps / band_max_bps are read but inert
+    let cfg = load_ok(&format!("{base}  band_window_h: 6\n  band_min_bps: -1\n  band_max_bps: 0.5\n"));
+    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_min_bps, cfg.band_max_bps), (None, 6.0, Some(-1.0), 0.5));
     let cfg = load_ok(MINIMAL);
-    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_max_bps), (None, 24.0, 40.0));
+    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_min_bps, cfg.band_max_bps), (None, 24.0, None, 40.0));
+}
+
+#[test]
+fn test_rolling_band_min_bps_config_validation() {
+    let base = "thresholds:\n  midline_bps: 0\n  upper_bps: 20\n  lower_bps: 20\n  midline_window_h: 12\n  band_k: 1.5\n";
+    for (extra, msg) in [
+        ("  band_min_bps: 0\n", "'thresholds.band_min_bps' must be > 0 / 必须大于 0"),
+        ("  band_min_bps: -2\n", "'thresholds.band_min_bps' must be > 0 / 必须大于 0"),
+        (
+            "  band_min_bps: 15\n  band_max_bps: 10\n",
+            "'thresholds.band_max_bps' (10) is below band_min_bps (15) / band_max_bps 不能小于 band_min_bps",
+        ),
+    ] {
+        assert_eq!(config_err(&format!("{base}{extra}")), msg);
+    }
+    // band_min_bps < configured upper/lower is valid (allows narrowing)
+    let cfg = load_ok(&format!("{base}  band_min_bps: 6\n  band_max_bps: 30\n"));
+    assert_eq!((cfg.band_min_bps, cfg.band_max_bps), (Some(6.0), 30.0));
+    // band_min_bps == band_max_bps is valid; cold-start upper/lower > band_max_bps is allowed when band_min_bps is set
+    let cfg = load_ok(&format!("{base}  band_min_bps: 6\n  band_max_bps: 15\n"));
+    assert_eq!((cfg.band_min_bps, cfg.band_max_bps), (Some(6.0), 15.0));
+    let cfg = load_ok(&format!("{base}  band_min_bps: 10\n  band_max_bps: 10\n"));
+    assert_eq!((cfg.band_min_bps, cfg.band_max_bps), (Some(10.0), 10.0));
 }
 
 /// config.py:497-498: take_profit_margin_bps defaults to 1.0 and must be >= 0, checked only with take_profit_bps.
