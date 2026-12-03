@@ -825,20 +825,8 @@ fn parse_bbo_csv(csv: &str) -> Vec<BboRow> {
         }
         rows.push(BboRow {
             ts,
-            entropy: BookSample {
-                ts,
-                bid: eb,
-                bid_sz: ebs,
-                ask: ea,
-                ask_sz: eas,
-            },
-            hedge: BookSample {
-                ts,
-                bid: hb,
-                bid_sz: hbs,
-                ask: ha,
-                ask_sz: has,
-            },
+            entropy: BookSample::new(ts, None, eb, ebs, ea, eas),
+            hedge: BookSample::new(ts, None, hb, hbs, ha, has),
         });
     }
     rows

@@ -31,13 +31,7 @@ fn base_cfg() -> LeadLagConf {
 }
 
 fn sample(ts: f64, px: f64) -> BookSample {
-    BookSample {
-        ts,
-        bid: px * 0.99995,
-        bid_sz: 100.0,
-        ask: px * 1.00005,
-        ask_sz: 100.0,
-    }
+    BookSample::new(ts, None, px * 0.99995, 100.0, px * 1.00005, 100.0)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -604,14 +598,38 @@ fn cold_start_does_not_backfill_prehistory_or_warm_the_grid() {
 
 #[test]
 fn price_source_micro_is_size_weighted() {
-    let s = BookSample {
-        ts: 0.0,
-        bid: 100.0,
-        bid_sz: 900.0,
-        ask: 100.1,
-        ask_sz: 100.0,
-    };
+    let s = BookSample::new(0.0, None, 100.0, 900.0, 100.1, 100.0);
     // A heavy bid is upward pressure: the size-weighted price leans toward the ask.
     assert!(s.micro() > s.mid());
     assert!(s.px(PriceSource::Micro) > s.px(PriceSource::Mid));
+}
+
+#[test]
+fn exchange_time_alignment_tracks_feed_age_and_neutralizes_delay_illusion() {
+    let mut cfg = base_cfg();
+    cfg.grid_ms = 250;
+    cfg.min_grid_samples = 60;
+    cfg.min_basis_samples = 10;
+    cfg.stats_refresh_sec = 5.0;
+    cfg.require_empirical_edge = true;
+
+    let (prices, _) = random_walk(400, 777, 10.0);
+    let mut est = LeadLagEstimator::new();
+    let t0 = 1_700_000_000.0;
+    for (k, &px) in prices.iter().enumerate() {
+        let ex_t = t0 + k as f64 * 0.25;
+        // Lighter arrives ~3ms after exchange time; HL arrives 225ms (300ms in the upper tail) after exchange time.
+        let hl_age = if k % 7 == 0 { 0.300 } else { 0.225 };
+        let h_sample = BookSample::new(ex_t + 0.003, Some(ex_t), px * 0.99995, 50.0, px * 1.00005, 50.0);
+        let e_sample = BookSample::new(ex_t + hl_age, Some(ex_t), px * 0.99995, 50.0, px * 1.00005, 50.0);
+        est.on_book(VenueId::Hedge, h_sample, &cfg);
+        est.on_book(VenueId::Entropy, e_sample, &cfg);
+    }
+    est.refresh(&cfg, t0 + 110.0);
+    let leader = est.choose_leader(&cfg, None);
+    assert_eq!(leader, None, "identical exchange-time paths with 225ms HL feed delay must not pick a leader; stats={:?}", est.stats);
+    assert!((est.stats.llr_eh - 1.0).abs() < 1e-6 && (est.stats.llr_he - 1.0).abs() < 1e-6);
+    assert!((est.stats.feed_age_entropy_p50_ms - 225.0).abs() < 1.0, "got {}", est.stats.feed_age_entropy_p50_ms);
+    assert!((est.stats.feed_age_entropy_p90_ms - 300.0).abs() < 1.0, "got {}", est.stats.feed_age_entropy_p90_ms);
+    assert!((est.stats.feed_age_hedge_p50_ms - 3.0).abs() < 1.0, "got {}", est.stats.feed_age_hedge_p50_ms);
 }

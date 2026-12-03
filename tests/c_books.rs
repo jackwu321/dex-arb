@@ -953,6 +953,28 @@ async fn lighter_book_state_after_diffs() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn lighter_feed_forwards_exchange_timestamp_in_frame_stamp() {
+    let stop = Event::new();
+    let (notify, stamps) = recorder();
+    let conn = FakeConnector::new(vec![Ok(vec![])], stop.clone());
+    let mut f = lighter_feed(conn.clone(), notify);
+    let mut ws = conn.connect(LURL).await.expect("fake");
+
+    let mut snap = lsnap(4097, json!(10), &[("1.5352", "120.55")], &[("1.5360", "95.12")]);
+    snap.as_object_mut().unwrap().insert("timestamp".into(), json!(1_796_183_760_123_i64));
+    f.handle_book(ws.as_mut(), &snap, true).await.unwrap();
+
+    let mut diff = ldiff(4097, json!(11), json!(11), &[("1.5353", "5.00")], &[]);
+    diff.as_object_mut().unwrap().insert("timestamp".into(), json!(1_796_183_760_456_i64));
+    f.handle_book(ws.as_mut(), &diff, false).await.unwrap();
+
+    let s = stamps.borrow();
+    assert_eq!(s.len(), 2);
+    assert_eq!(s[0].ex_ts_ms, Some(1_796_183_760_123));
+    assert_eq!(s[1].ex_ts_ms, Some(1_796_183_760_456));
+}
+
+#[tokio::test(start_paused = true)]
 async fn lighter_string_nonce_raises_on_next_diff_and_reconnects() {
     logfmt::capture_start();
     let stop = Event::new();

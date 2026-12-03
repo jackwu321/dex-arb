@@ -753,9 +753,9 @@ impl Engine {
         Rc::new(move |stamp: FrameStamp| {
             if let Some(eng) = me.upgrade() {
                 eng.st.borrow_mut().last_frame = Some(stamp);
-                // Lead-lag needs every BBO tick; `ll_on_book_update` is a no-op when disabled.
+                // Lead-lag needs every BBO tick; `ll_on_book_stamp` is a no-op when disabled.
                 if eng.cfg.borrow().lead_lag.enabled {
-                    eng.ll_on_book_update(stamp.venue, stamp.recv_ts);
+                    eng.ll_on_book_stamp(stamp.venue, stamp.recv_ts, stamp.ex_ts_ms);
                 }
                 eng.update_evt.set();
             }

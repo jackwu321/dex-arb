@@ -179,7 +179,12 @@ impl SkipReason {
 /// One BBO observation of one venue.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BookSample {
+    /// Effective alignment timestamp (seconds): exchange time when present, else `recv_ts`.
     pub ts: f64,
+    /// Local receive wall-clock timestamp (seconds).
+    pub recv_ts: f64,
+    /// Exchange timestamp (seconds) if supplied by the venue frame (`ex_ts_ms / 1000.0`).
+    pub ex_ts: Option<f64>,
     pub bid: f64,
     pub bid_sz: f64,
     pub ask: f64,
@@ -187,20 +192,41 @@ pub struct BookSample {
 }
 
 impl BookSample {
+    /// Construct a sample with explicit receive and optional exchange timestamps.
+    pub fn new(
+        recv_ts: f64,
+        ex_ts: Option<f64>,
+        bid: f64,
+        bid_sz: f64,
+        ask: f64,
+        ask_sz: f64,
+    ) -> Self {
+        let ex_ts = ex_ts.filter(|t| t.is_finite() && *t > 0.0);
+        BookSample {
+            ts: ex_ts.unwrap_or(recv_ts),
+            recv_ts,
+            ex_ts,
+            bid,
+            bid_sz,
+            ask,
+            ask_sz,
+        }
+    }
+
     /// `None` unless the book has a valid two-sided touch (`best_bid < best_ask`).
-    pub fn from_book(b: &OrderBook, ts: f64) -> Option<BookSample> {
+    pub fn from_book(b: &OrderBook, recv_ts: f64, ex_ts_ms: Option<i64>) -> Option<BookSample> {
         let (bid, bid_sz, ask, ask_sz) = b.top4();
         let (bid, bid_sz, ask, ask_sz) = (bid?, bid_sz?, ask?, ask_sz?);
         if !(bid.is_finite() && ask.is_finite() && bid > 0.0 && ask > bid) {
             return None;
         }
-        Some(BookSample {
-            ts,
-            bid,
-            bid_sz,
-            ask,
-            ask_sz,
-        })
+        let ex_ts = ex_ts_ms.filter(|&ms| ms > 0).map(|ms| ms as f64 / 1000.0);
+        Some(BookSample::new(recv_ts, ex_ts, bid, bid_sz, ask, ask_sz))
+    }
+
+    /// Measured feed age (`recv_ts - ex_ts`, clamped `>= 0.0`) in seconds when `ex_ts` is present.
+    pub fn feed_age_sec(&self) -> Option<f64> {
+        self.ex_ts.map(|ex| (self.recv_ts - ex).max(0.0))
     }
 
     pub fn mid(&self) -> f64 {

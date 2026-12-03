@@ -88,7 +88,8 @@ pub fn unsubscribe_msg(market_id: i64) -> String {
 /// `json.dumps({"type": "pong"})`.
 pub const PONG: &str = r#"{"type": "pong"}"#;
 
-/// LighterBookFeed state. `notify` records `FrameStamp { venue, recv_ts, ex_ts_ms: None }`.
+/// LighterBookFeed state. `notify` records `FrameStamp { venue, recv_ts, ex_ts_ms }`, carrying
+/// Lighter's `timestamp` (ms) when present on snapshot/diff frames.
 pub struct LighterBookFeed {
     pub venue: VenueId,
     /// `"LIGHTER"`
@@ -121,7 +122,11 @@ impl LighterBookFeed {
     }
 
     fn notify_now(&self) {
-        (self.notify)(stamp(self.venue, None));
+        self.notify_stamp(None);
+    }
+
+    fn notify_stamp(&self, ex_ts_ms: Option<i64>) {
+        (self.notify)(stamp(self.venue, ex_ts_ms));
     }
 
     /// `run(stop)` (feeds.py:95-130). Logs `[%s] connected (%s)`; after any exit `book.ready = False`,
@@ -202,13 +207,17 @@ impl LighterBookFeed {
         if snapshot {
             self.nonce = NonceVal::from_json(py_get(ob, "nonce")?);
             self.synced = true;
+            let ex_ts = msg.get("timestamp").and_then(Value::as_i64).filter(|t| *t > 0);
             let counts = {
                 let mut b = self.book.borrow_mut();
                 b.apply_lighter_json(ob, true).map_err(|e| FeedError(e.0))?;
+                if let Some(ts) = ex_ts {
+                    b.stamp_lag_ms(ts);
+                }
                 (b.bids.len(), b.asks.len())
             };
             log_info!(FEEDS, "[%s] snapshot: %d bids / %d asks", self.name.as_str(), counts.0, counts.1);
-            self.notify_now();
+            self.notify_stamp(ex_ts);
             return Ok(());
         }
         if !self.synced {
@@ -232,14 +241,15 @@ impl LighterBookFeed {
         if end.is_some() {
             self.nonce = end;
         }
+        let ex_ts = msg.get("timestamp").and_then(Value::as_i64).filter(|t| *t > 0);
         {
             let mut b = self.book.borrow_mut();
             b.apply_lighter_json(ob, false).map_err(|e| FeedError(e.0))?;
-            if let Some(ts) = msg.get("timestamp").and_then(Value::as_i64).filter(|t| *t > 0) {
+            if let Some(ts) = ex_ts {
                 b.stamp_lag_ms(ts);
             }
         }
-        self.notify_now();
+        self.notify_stamp(ex_ts);
         Ok(())
     }
 }
