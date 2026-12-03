@@ -113,6 +113,10 @@ pub struct Cli {
     /// SHADOW: simulated Lighter order latency (ms) before the book walk.
     #[arg(long, default_value_t = 0.0)]
     pub sim_latency_hedge_ms: f64,
+    /// SHADOW: add each venue's measured feed age (`OrderBook::lag_sec`) to its simulated order
+    /// latency so ShadowVenue walks the book a real order meets (Tokyo: e.g. 150ms + ~225ms HL age).
+    #[arg(long, alias = "sim-latency-feed-comp")]
+    pub sim_feed_comp: bool,
     /// SHADOW: disable the mirror task (positions/lots from live).
     #[arg(long)]
     pub no_mirror: bool,
@@ -137,6 +141,9 @@ pub struct Cli {
     /// Accepted for CLI parity with main.py (dashboard language); ignored.
     #[arg(long)]
     pub cn: bool,
+    /// Override Hyperliquid WebSocket URL (e.g. ws://127.0.0.1:8787 for local hl-hub).
+    #[arg(long)]
+    pub hl_ws_url: Option<String>,
     /// LIVE only: check keys, signers, identities and positions, then exit (no leverage call, no order).
     #[arg(long)]
     pub preflight: bool,
@@ -287,6 +294,7 @@ async fn amain(cfg: config::Config, cli: Cli, mode: RunMode, paths: PathPlan, ho
         let sim = SimParams {
             latency_entropy_sec: cli.sim_latency_entropy_ms.max(0.0) / 1000.0,
             latency_hedge_sec: cli.sim_latency_hedge_ms.max(0.0) / 1000.0,
+            feed_age_comp: cli.sim_feed_comp,
         };
         (ShadowVenue::wrap(entropy, sim), ShadowVenue::wrap(hedge, sim))
     } else {
@@ -353,6 +361,15 @@ pub fn run_with(cli: Cli, mode: RunMode, hooks: Hooks) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Some(url) = &cli.hl_ws_url {
+        if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+            logfmt::print_stderr(&format!(
+                "config error: --hl-ws-url must start with ws:// or wss://, got {url:?}"
+            ));
+            return ExitCode::from(2);
+        }
+        cfg.hl_ws_url = url.clone();
+    }
     if mode.is_shadow() {
         if let (Some(a), Some(i)) = (&cli.hl_address, cli.lighter_account_index) {
             config::inject_read_identity(&mut cfg, a, i);

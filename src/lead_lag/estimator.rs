@@ -12,6 +12,8 @@ use super::{BookSample, LeaderMode, PriceSource};
 
 /// Hard cap on stored samples per venue (memory guard; window pruning is the usual bound).
 pub const MAX_SAMPLES: usize = 20_000;
+/// Rolling sample window size for per-venue feed-age (`recv - ex`) p50/p90 tracking.
+const FEED_AGE_WINDOW: usize = 512;
 /// Smoothing term of the lead-lag ratio.
 const LLR_EPS: f64 = 0.05;
 /// Auto mode needs this much LLR dominance to switch an established leader.
@@ -38,6 +40,13 @@ pub struct EstimatorSnapshot {
     pub vol_hedge_bps: f64,
     pub spread_entropy_bps: f64,
     pub spread_hedge_bps: f64,
+    /// Rolling per-venue feed age (`recv_ts - ex_ts`) in milliseconds (0 when no exchange stamps yet).
+    pub feed_age_entropy_p50_ms: f64,
+    pub feed_age_entropy_p90_ms: f64,
+    pub feed_age_hedge_p50_ms: f64,
+    pub feed_age_hedge_p90_ms: f64,
+    pub feed_age_entropy_samples: usize,
+    pub feed_age_hedge_samples: usize,
 }
 
 impl Default for EstimatorSnapshot {
@@ -61,6 +70,12 @@ impl Default for EstimatorSnapshot {
             vol_hedge_bps: 0.0,
             spread_entropy_bps: 0.0,
             spread_hedge_bps: 0.0,
+            feed_age_entropy_p50_ms: 0.0,
+            feed_age_entropy_p90_ms: 0.0,
+            feed_age_hedge_p50_ms: 0.0,
+            feed_age_hedge_p90_ms: 0.0,
+            feed_age_entropy_samples: 0,
+            feed_age_hedge_samples: 0,
         }
     }
 }
@@ -73,7 +88,12 @@ struct Probe {
     dir: i32,
     disloc_bps: f64,
     follower: VenueId,
+    /// follower price at exchange time `t0` (used to measure true catch-up lag `tau`)
     follow0: f64,
+    /// effective execution latency (`follower feed_age_p50 + order_latency`) at probe start (seconds)
+    exec_latency_sec: f64,
+    /// follower price at exchange time `t0 + exec_latency_sec` (realistic fill reference for beta/hit)
+    follow_entry: f64,
     cost_bps: f64,
     tau: Option<f64>,
 }
@@ -102,6 +122,8 @@ pub struct LeadLagEstimator {
     last_probe_ts: f64,
     /// taker fee bps `[entropy, hedge]`, injected by the engine (0.0 in unit tests)
     fee_bps: [f64; 2],
+    /// Rolling measured feed ages `(recv_ts - ex_ts) * 1000.0` (ms) per venue `[entropy, hedge]`.
+    feed_age_ms: [VecDeque<f64>; 2],
 }
 
 impl LeadLagEstimator {
@@ -183,26 +205,128 @@ impl LeadLagEstimator {
     }
 
     /// Record a book update and run all incremental updates (basis, stats, impulse tracker).
+    ///
+    /// Samples are aligned on exchange time (`sample.ts = sample.ex_ts.unwrap_or(sample.recv_ts)`).
+    /// When `sample.ex_ts` is present, `(recv_ts - ex_ts) * 1000` is recorded into the rolling
+    /// per-venue feed-age window.
     pub fn on_book(&mut self, venue: VenueId, sample: BookSample, cfg: &LeadLagConf) {
         let source = PriceSource::parse(&cfg.price_source);
+        if let Some(age_sec) = sample.feed_age_sec() {
+            let ages = &mut self.feed_age_ms[venue.idx()];
+            ages.push_back(age_sec * 1000.0);
+            while ages.len() > FEED_AGE_WINDOW {
+                ages.pop_front();
+            }
+            self.refresh_feed_age_stats();
+        }
         {
             let q = self.samples_mut(venue);
+            // Keep each venue's alignment timeline non-decreasing (protects grid/price_at invariants).
+            if q.back().is_some_and(|last| sample.ts < last.ts) {
+                return;
+            }
             q.push_back(sample);
             let horizon = cfg.stats_window_sec.max(cfg.basis_window_sec) + 10.0;
             while q.front().is_some_and(|s| sample.ts - s.ts > horizon) || q.len() > MAX_SAMPLES {
                 q.pop_front();
             }
         }
-        self.push_basis(sample.ts, cfg);
-        if sample.ts - self.last_refresh >= cfg.stats_refresh_sec {
-            self.refresh(cfg, sample.ts);
+        self.push_basis(cfg);
+        if sample.recv_ts - self.last_refresh >= cfg.stats_refresh_sec {
+            self.refresh(cfg, sample.recv_ts);
         }
-        let settled = self.update_probes(sample.ts, cfg, source);
+        let settled = self.update_probes(cfg, source);
         if settled {
             // Do not wait for the next periodic refresh: a settled event can flip the empirical gates.
             self.refresh_empirical(cfg);
         }
-        self.register_probe(sample.ts, cfg, source);
+        self.register_probe(cfg, source);
+    }
+
+    /// Rolling feed age p50 (ms) for `venue`, if at least one exchange-stamped frame has arrived.
+    pub fn feed_age_p50_ms(&self, venue: VenueId) -> Option<f64> {
+        let ages = &self.feed_age_ms[venue.idx()];
+        if ages.is_empty() {
+            None
+        } else {
+            Some(percentile_ms(ages, 0.50))
+        }
+    }
+
+    /// Rolling feed age p90 (ms) for `venue`, if at least one exchange-stamped frame has arrived.
+    pub fn feed_age_p90_ms(&self, venue: VenueId) -> Option<f64> {
+        let ages = &self.feed_age_ms[venue.idx()];
+        if ages.is_empty() {
+            None
+        } else {
+            Some(percentile_ms(ages, 0.90))
+        }
+    }
+
+    /// Effective execution latency (seconds) for an order sent to `follower`:
+    /// `effective follower feed-age + configured order_latency`.
+    /// Until at least `cfg.min_feed_age_samples` exchange-stamped observations exist for
+    /// `follower`, falls back to `cfg.feed_age_prior_ms(follower)` so cold-start latency is never
+    /// underestimated; once warm, uses the measured rolling p50.
+    pub fn exec_latency_sec(&self, follower: VenueId, cfg: &LeadLagConf) -> f64 {
+        let min_samples = cfg.min_feed_age_samples.max(1) as usize;
+        let feed_age_ms = if self.feed_age_ms[follower.idx()].len() >= min_samples {
+            self.feed_age_p50_ms(follower)
+                .unwrap_or_else(|| cfg.feed_age_prior_ms(follower))
+        } else {
+            cfg.feed_age_prior_ms(follower)
+        };
+        (feed_age_ms / 1000.0) + cfg.order_latency_sec(follower)
+    }
+
+    /// Estimated exchange-time catch-up lag (seconds) for `leader -> follower`.
+    /// Prefers empirical median `tau_lag_sec` once warm, else falls back to CCF peak lag.
+    pub fn catchup_lag_sec(&self, leader: VenueId, cfg: &LeadLagConf) -> f64 {
+        if self.stats.impulse_samples >= cfg.min_impulse_samples.max(1) as usize
+            && self.stats.tau_lag_sec > 0.0
+        {
+            return self.stats.tau_lag_sec;
+        }
+        let ccf_lag = match leader {
+            VenueId::Entropy => self.stats.lag_eh_sec,
+            VenueId::Hedge => self.stats.lag_he_sec,
+        };
+        if ccf_lag > 0.0 {
+            ccf_lag
+        } else {
+            self.stats.tau_lag_sec.max(0.0)
+        }
+    }
+
+    /// Expected remaining capture ratio after `exec_latency_sec`.
+    /// Empirical settled probes already measure capture from `t0 + exec_latency`, while the cold-start
+    /// `prior_beta` portion is discounted by the remaining fraction `(tau - exec_latency) / tau`.
+    pub fn effective_beta(&self, leader: VenueId, cfg: &LeadLagConf) -> f64 {
+        let follower = leader.other();
+        let exec_lat = self.exec_latency_sec(follower, cfg);
+        let tau = self.catchup_lag_sec(leader, cfg);
+        let base_beta = self.stats.beta.clamp(0.0, cfg.beta_cap);
+        if exec_lat <= 0.0 || tau <= 0.0 {
+            return base_beta;
+        }
+        let rem_frac = ((tau - exec_lat) / tau).clamp(0.0, 1.0);
+        let w = (self.stats.impulse_samples as f64 / cfg.min_impulse_samples.max(1) as f64).min(1.0);
+        (w * base_beta + (1.0 - w) * base_beta * rem_frac).clamp(0.0, cfg.beta_cap)
+    }
+
+    fn refresh_feed_age_stats(&mut self) {
+        let e = &self.feed_age_ms[VenueId::Entropy.idx()];
+        self.stats.feed_age_entropy_samples = e.len();
+        if !e.is_empty() {
+            self.stats.feed_age_entropy_p50_ms = percentile_ms(e, 0.50);
+            self.stats.feed_age_entropy_p90_ms = percentile_ms(e, 0.90);
+        }
+        let h = &self.feed_age_ms[VenueId::Hedge.idx()];
+        self.stats.feed_age_hedge_samples = h.len();
+        if !h.is_empty() {
+            self.stats.feed_age_hedge_p50_ms = percentile_ms(h, 0.50);
+            self.stats.feed_age_hedge_p90_ms = percentile_ms(h, 0.90);
+        }
     }
 
     /// Recompute the stats only when the refresh cadence has elapsed (the entry path used to call
@@ -213,25 +337,32 @@ impl LeadLagEstimator {
         }
     }
 
-    /// Recompute the structural basis. 1 Hz sampling of `(E/H - 1) * 1e4` (mid, like the recorder).
-    fn push_basis(&mut self, now: f64, cfg: &LeadLagConf) {
-        if now - self.last_basis_ts < 1.0 {
-            return;
-        }
+    /// Recompute the structural basis. 1 Hz sampling of `(E/H - 1) * 1e4` at the common exchange
+    /// timestamp `min(latest_E.ts, latest_H.ts)` so feed-age asymmetry does not bias the basis.
+    fn push_basis(&mut self, cfg: &LeadLagConf) {
         let (Some(e), Some(h)) = (self.latest(VenueId::Entropy), self.latest(VenueId::Hedge))
         else {
             return;
         };
-        let (em, hm) = (e.mid(), h.mid());
+        let t_common = e.ts.min(h.ts);
+        if t_common - self.last_basis_ts < 1.0 {
+            return;
+        }
+        let (Some(em), Some(hm)) = (
+            self.price_at(VenueId::Entropy, t_common, PriceSource::Mid),
+            self.price_at(VenueId::Hedge, t_common, PriceSource::Mid),
+        ) else {
+            return;
+        };
         if !(em > 0.0 && hm > 0.0) {
             return;
         }
-        self.last_basis_ts = now;
-        self.basis_hist.push_back((now, (em / hm - 1.0) * 1e4));
+        self.last_basis_ts = t_common;
+        self.basis_hist.push_back((t_common, (em / hm - 1.0) * 1e4));
         while self
             .basis_hist
             .front()
-            .is_some_and(|(t, _)| now - *t > cfg.basis_window_sec)
+            .is_some_and(|(t, _)| t_common - *t > cfg.basis_window_sec)
         {
             self.basis_hist.pop_front();
         }
@@ -283,14 +414,22 @@ impl LeadLagEstimator {
         Some(d as f64 * (now - base))
     }
 
-    /// Recompute CCF/LLR/volatility over the stats window (forward-filled grid).
+    /// Recompute CCF/LLR/volatility over the stats window on the exchange-time aligned grid ending
+    /// at `min(latest_E.ts, latest_H.ts)` (so slower feed arrival never induces fake lead/lag).
     pub fn refresh(&mut self, cfg: &LeadLagConf, now: f64) {
         self.last_refresh = now;
+        self.refresh_feed_age_stats();
+        let (Some(le_s), Some(lh_s)) = (self.latest(VenueId::Entropy), self.latest(VenueId::Hedge))
+        else {
+            self.stats.grid_samples = 0;
+            return;
+        };
+        let grid_end = le_s.ts.min(lh_s.ts);
         let source = PriceSource::parse(&cfg.price_source);
         let dt = (cfg.grid_ms as f64 / 1000.0).max(0.001);
         let lmax = ((cfg.max_lag_sec / dt).ceil() as usize).max(1);
-        let start = now - cfg.stats_window_sec;
-        let n = (((now - start) / dt).floor() as usize).saturating_add(1);
+        let start = grid_end - cfg.stats_window_sec;
+        let n = (((grid_end - start) / dt).floor() as usize).saturating_add(1);
         if n < lmax + 4 {
             self.stats.grid_samples = 0;
             return;
@@ -343,11 +482,15 @@ impl LeadLagEstimator {
             }
             if rho_eh > peak_eh {
                 peak_eh = rho_eh;
-                lag_eh = l;
+                if rho_eh > 0.0 {
+                    lag_eh = l;
+                }
             }
             if rho_he > peak_he {
                 peak_he = rho_he;
-                lag_he = l;
+                if rho_he > 0.0 {
+                    lag_he = l;
+                }
             }
         }
         self.stats.llr_eh = (s_eh + LLR_EPS) / (s_he + LLR_EPS);
@@ -424,24 +567,25 @@ impl LeadLagEstimator {
     }
 
     /// Register a new impulse probe when the relevant leader moved enough with a residual dislocation.
-    /// The direction is chosen independently of `stats.leader`: if it depended on the empirical gate,
-    /// a beta/hit-rate failure would set the leader to `None` and permanently stop the probes.
+    /// Uses exchange time (`latest(leader).ts`, fallback recv) so feed-age offset does not forge probes.
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN reference price must not register a probe
-    fn register_probe(&mut self, now: f64, cfg: &LeadLagConf, source: PriceSource) {
+    fn register_probe(&mut self, cfg: &LeadLagConf, source: PriceSource) {
         if !self.warm(cfg) {
             return;
         }
         let leader = self.empirical_direction();
         let follower = leader.other();
-        if now - self.last_probe_ts < (cfg.empirical_horizon_sec * 0.25).max(0.2) {
+        let Some(ls) = self.latest(leader) else {
+            return;
+        };
+        let t0 = ls.ts;
+        if t0 - self.last_probe_ts < (cfg.empirical_horizon_sec * 0.25).max(0.2) {
             return;
         }
-        let Some(prev) = self.price_at(leader, now - cfg.impulse_window_sec, source) else {
+        let Some(prev) = self.price_at(leader, t0 - cfg.impulse_window_sec, source) else {
             return;
         };
-        let Some(cur) = self.latest(leader).map(|s| s.px(source)) else {
-            return;
-        };
+        let cur = ls.px(source);
         if !(prev > 0.0) {
             return;
         }
@@ -469,50 +613,100 @@ impl LeadLagEstimator {
         // and over-estimated the hit rate, notably on the higher-fee HL side).
         let cost_bps =
             fs.spread_bps() + cfg.latency_slip_buffer_bps + 2.0 * self.fee_bps(follower);
-        self.last_probe_ts = now;
+        let exec_latency_sec = self.exec_latency_sec(follower, cfg);
+        let t_entry = t0 + exec_latency_sec;
+        self.last_probe_ts = t0;
         self.probes.push_back(Probe {
-            t0: now,
+            t0,
             leader,
             dir,
             disloc_bps: disloc.max(1.0),
             follower,
-            follow0: fs.px(source),
+            // If follower's exchange time already reached `t0`, snapshot at `t0`; otherwise settle
+            // `follow0` once follower's exchange timeline reaches `t0` in `update_probes`.
+            follow0: if fs.ts >= t0 - 1e-9 {
+                self.price_at(follower, t0, source).unwrap_or(0.0)
+            } else {
+                0.0
+            },
+            exec_latency_sec,
+            // Realistic entry fill price at `t0 + exec_latency_sec`, anchored once follower reaches `t_entry`.
+            follow_entry: if fs.ts >= t_entry - 1e-9 {
+                self.price_at(follower, t_entry, source).unwrap_or(0.0)
+            } else {
+                0.0
+            },
             cost_bps,
             tau: None,
         });
     }
 
-    /// Track and settle impulse probes (also records the first time >= 50% of the dislocation is captured).
+    /// Track and settle impulse probes on the follower's exchange timeline.
+    /// Catch-up lag `tau` is measured from `t0`, while empirical `beta` and `hit` are measured from
+    /// realistic fill time `t0 + exec_latency_sec` to `t0 + horizon`.
     /// Returns `true` when at least one new event settled (the caller refreshes the empirical stats).
-    fn update_probes(&mut self, now: f64, cfg: &LeadLagConf, source: PriceSource) -> bool {
+    fn update_probes(&mut self, cfg: &LeadLagConf, source: PriceSource) -> bool {
         let horizon = cfg.empirical_horizon_sec;
-        let px_e = self.latest(VenueId::Entropy).map(|s| s.px(source));
-        let px_h = self.latest(VenueId::Hedge).map(|s| s.px(source));
+        let lat_e = self.latest(VenueId::Entropy);
+        let lat_h = self.latest(VenueId::Hedge);
         let mut done: Vec<Event> = Vec::new();
-        for p in self.probes.iter_mut() {
-            let fpx = match p.follower {
-                VenueId::Entropy => px_e,
-                VenueId::Hedge => px_h,
+        let mut settled_idx: Vec<bool> = Vec::with_capacity(self.probes.len());
+        for i in 0..self.probes.len() {
+            let p_follower = self.probes[i].follower;
+            let f_lat = match p_follower {
+                VenueId::Entropy => lat_e,
+                VenueId::Hedge => lat_h,
             };
-            let Some(fpx) = fpx else { break };
+            let Some(f_lat) = f_lat else {
+                settled_idx.push(false);
+                continue;
+            };
+            let t_f = f_lat.ts;
+            let p_t0 = self.probes[i].t0;
+            let t_entry = p_t0 + self.probes[i].exec_latency_sec;
+            // Anchor `follow0` once follower's exchange timeline reaches `t0`.
+            if self.probes[i].follow0 <= 0.0 && t_f >= p_t0 - 1e-9 {
+                if let Some(p0) = self.price_at(p_follower, p_t0, source) {
+                    self.probes[i].follow0 = p0;
+                }
+            }
+            // Anchor realistic fill price `follow_entry` once follower reaches `t0 + exec_latency_sec`.
+            if self.probes[i].follow_entry <= 0.0 && t_f >= t_entry - 1e-9 {
+                if let Some(pe) = self.price_at(p_follower, t_entry, source) {
+                    self.probes[i].follow_entry = pe;
+                }
+            }
+            let p = &mut self.probes[i];
             if p.follow0 <= 0.0 {
+                settled_idx.push(false);
                 continue;
             }
-            let raw = p.dir as f64 * (fpx / p.follow0 - 1.0) * 1e4;
-            if p.tau.is_none() && raw >= 0.5 * p.disloc_bps {
-                p.tau = Some(now - p.t0);
+            let fpx = f_lat.px(source);
+            let raw_from_t0 = p.dir as f64 * (fpx / p.follow0 - 1.0) * 1e4;
+            if p.tau.is_none() && t_f >= p.t0 && raw_from_t0 >= 0.5 * p.disloc_bps {
+                p.tau = Some((t_f - p.t0).max(0.0));
             }
-            if now - p.t0 >= horizon {
-                let beta = (raw / p.disloc_bps.max(1.0)).clamp(-0.5, 1.5);
+            if t_f - p.t0 >= horizon {
+                let entry_ref = if p.follow_entry > 0.0 { p.follow_entry } else { p.follow0 };
+                let post_lat_raw = p.dir as f64 * (fpx / entry_ref - 1.0) * 1e4;
+                let beta = (post_lat_raw / p.disloc_bps.max(1.0)).clamp(-0.5, 1.5);
                 done.push(Event {
                     leader: p.leader,
                     beta,
-                    hit: raw > p.cost_bps,
+                    hit: post_lat_raw > p.cost_bps,
                     tau: p.tau.unwrap_or(horizon),
                 });
+                settled_idx.push(true);
+            } else {
+                settled_idx.push(false);
             }
         }
-        self.probes.retain(|p| now - p.t0 < horizon);
+        let mut k = 0usize;
+        self.probes.retain(|_| {
+            let keep = !settled_idx[k];
+            k += 1;
+            keep
+        });
         let settled = !done.is_empty();
         for e in done {
             self.events.push_back(e);
@@ -682,4 +876,14 @@ fn vol_scaled(rets: &[f64], horizon_sec: f64, dt: f64) -> f64 {
     let mean = rets.iter().sum::<f64>() / rets.len() as f64;
     let var = rets.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / (rets.len() - 1) as f64;
     var.max(0.0).sqrt() * (horizon_sec / dt).max(1.0).sqrt()
+}
+
+fn percentile_ms(q: &VecDeque<f64>, p: f64) -> f64 {
+    if q.is_empty() {
+        return 0.0;
+    }
+    let mut v: Vec<f64> = q.iter().copied().collect();
+    v.sort_by(f64::total_cmp);
+    let idx = ((v.len() - 1) as f64 * p).round() as usize;
+    v[idx.min(v.len() - 1)]
 }

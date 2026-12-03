@@ -31,13 +31,7 @@ fn base_cfg() -> LeadLagConf {
 }
 
 fn sample(ts: f64, px: f64) -> BookSample {
-    BookSample {
-        ts,
-        bid: px * 0.99995,
-        bid_sz: 100.0,
-        ask: px * 1.00005,
-        ask_sz: 100.0,
-    }
+    BookSample::new(ts, None, px * 0.99995, 100.0, px * 1.00005, 100.0)
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -324,6 +318,7 @@ fn good_ctx() -> EntryCtx {
         leader_fresh: true,
         follower_fresh: true,
         empirical_ok: true,
+        ..Default::default()
     }
 }
 
@@ -604,14 +599,202 @@ fn cold_start_does_not_backfill_prehistory_or_warm_the_grid() {
 
 #[test]
 fn price_source_micro_is_size_weighted() {
-    let s = BookSample {
-        ts: 0.0,
-        bid: 100.0,
-        bid_sz: 900.0,
-        ask: 100.1,
-        ask_sz: 100.0,
-    };
+    let s = BookSample::new(0.0, None, 100.0, 900.0, 100.1, 100.0);
     // A heavy bid is upward pressure: the size-weighted price leans toward the ask.
     assert!(s.micro() > s.mid());
     assert!(s.px(PriceSource::Micro) > s.px(PriceSource::Mid));
+}
+
+#[test]
+fn exchange_time_alignment_tracks_feed_age_and_neutralizes_delay_illusion() {
+    let mut cfg = base_cfg();
+    cfg.grid_ms = 250;
+    cfg.min_grid_samples = 60;
+    cfg.min_basis_samples = 10;
+    cfg.stats_refresh_sec = 5.0;
+    cfg.require_empirical_edge = true;
+
+    let (prices, _) = random_walk(400, 777, 10.0);
+    let mut est = LeadLagEstimator::new();
+    let t0 = 1_700_000_000.0;
+    for (k, &px) in prices.iter().enumerate() {
+        let ex_t = t0 + k as f64 * 0.25;
+        // Lighter arrives ~3ms after exchange time; HL arrives 225ms (300ms in the upper tail) after exchange time.
+        let hl_age = if k % 7 == 0 { 0.300 } else { 0.225 };
+        let h_sample = BookSample::new(ex_t + 0.003, Some(ex_t), px * 0.99995, 50.0, px * 1.00005, 50.0);
+        let e_sample = BookSample::new(ex_t + hl_age, Some(ex_t), px * 0.99995, 50.0, px * 1.00005, 50.0);
+        est.on_book(VenueId::Hedge, h_sample, &cfg);
+        est.on_book(VenueId::Entropy, e_sample, &cfg);
+    }
+    est.refresh(&cfg, t0 + 110.0);
+    let leader = est.choose_leader(&cfg, None);
+    assert_eq!(leader, None, "identical exchange-time paths with 225ms HL feed delay must not pick a leader; stats={:?}", est.stats);
+    assert!((est.stats.llr_eh - 1.0).abs() < 1e-6 && (est.stats.llr_he - 1.0).abs() < 1e-6);
+    assert!((est.stats.feed_age_entropy_p50_ms - 225.0).abs() < 1.0, "got {}", est.stats.feed_age_entropy_p50_ms);
+    assert!((est.stats.feed_age_entropy_p90_ms - 300.0).abs() < 1.0, "got {}", est.stats.feed_age_entropy_p90_ms);
+    assert!((est.stats.feed_age_hedge_p50_ms - 3.0).abs() < 1.0, "got {}", est.stats.feed_age_hedge_p50_ms);
+}
+
+#[test]
+fn latency_aware_entry_gates_and_empirical_post_latency_capture() {
+    let mut cfg = base_cfg();
+    assert_eq!(cfg.entropy_order_latency_ms, 150.0);
+    assert_eq!(cfg.hedge_order_latency_ms, 305.0);
+    cfg.signal_persist_sec = 0.0;
+
+    let base_ctx = EntryCtx {
+        leader_delta_bps: 10.0,
+        vol_lead_bps: 3.0,
+        leader_retrace_bps: 0.0,
+        follower_delta_bps: 0.0,
+        disloc_bps: 10.0,
+        leader_spread_bps: 1.0,
+        follower_spread_bps: 1.0,
+        leader_fresh: true,
+        follower_fresh: true,
+        empirical_ok: true,
+        catchup_lag_sec: 0.25,
+        exec_latency_sec: 0.375,
+        expected_remaining_move_bps: 8.0,
+        min_required_move_bps: 4.0,
+    };
+    // catch-up lag (250ms) <= exec_latency (375ms) -> LatencyTooHigh
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &base_ctx, 100.0, None),
+        EntryOutcome::Skip(SkipReason::LatencyTooHigh)
+    );
+
+    // catch-up lag (500ms) > exec_latency (375ms), but remaining move (2.0 bps) < required (4.0 bps) -> EdgeGoneAfterLatency
+    let mut gone = base_ctx;
+    gone.catchup_lag_sec = 0.50;
+    gone.expected_remaining_move_bps = 2.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &gone, 100.0, None),
+        EntryOutcome::Skip(SkipReason::EdgeGoneAfterLatency)
+    );
+
+    // catch-up lag (1.0s) > exec_latency (375ms) and remaining move (6.0 bps) >= required (4.0 bps) -> Go
+    let mut ok = base_ctx;
+    ok.catchup_lag_sec = 1.0;
+    ok.expected_remaining_move_bps = 6.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &ok, 100.0, None),
+        EntryOutcome::Go
+    );
+
+    // R1: unknown catch-up lag (0.0) fails closed with LatencyUnknown when require_empirical_edge=true,
+    // and fails open (keeps legacy behaviour) when require_empirical_edge=false.
+    let mut unknown = base_ctx;
+    unknown.catchup_lag_sec = 0.0;
+    let mut cfg_emp = cfg.clone();
+    cfg_emp.require_empirical_edge = true;
+    assert_eq!(
+        signal::evaluate_entry(&cfg_emp, &unknown, 100.0, None),
+        EntryOutcome::Skip(SkipReason::LatencyUnknown)
+    );
+    assert_eq!(SkipReason::LatencyUnknown.as_str(), "latency_unknown");
+    let mut cfg_no_emp = cfg.clone();
+    cfg_no_emp.require_empirical_edge = false;
+    assert_eq!(
+        signal::evaluate_entry(&cfg_no_emp, &unknown, 100.0, None),
+        EntryOutcome::Go
+    );
+
+    // Empirical follow-through probe: follower catches up at 200ms (< exec_latency 375ms) -> post-latency beta == 0, hit == false!
+    let mut ecfg = base_cfg();
+    ecfg.grid_ms = 200;
+    ecfg.stats_window_sec = 60.0;
+    ecfg.min_grid_samples = 20;
+    ecfg.min_basis_samples = 5;
+    ecfg.empirical_horizon_sec = 2.0;
+    ecfg.min_impulse_samples = 1;
+    ecfg.entropy_order_latency_ms = 150.0;
+    ecfg.min_impulse_bps = 5.0;
+    ecfg.min_disloc_bps = 4.0;
+    let mut est = LeadLagEstimator::new();
+    let t0 = 1_700_000_000.0;
+    // Warm up 20s with HL feed age = 225ms (so exec_latency for HL follower = 225 + 150 = 375ms).
+    for k in 0..100 {
+        let t = t0 + k as f64 * 0.2;
+        let px = 100.0 + (k % 2) as f64 * 0.001;
+        est.on_book(VenueId::Hedge, BookSample::new(t + 0.003, Some(t), px * 0.99995, 50.0, px * 1.00005, 50.0), &ecfg);
+        est.on_book(VenueId::Entropy, BookSample::new(t + 0.225, Some(t), px * 0.99995, 50.0, px * 1.00005, 50.0), &ecfg);
+    }
+    est.refresh(&ecfg, t0 + 20.5);
+    assert!((est.exec_latency_sec(VenueId::Entropy, &ecfg) - 0.375).abs() < 0.01);
+
+    // Force Hedge as leader and trigger a +12 bps impulse on Hedge at t_imp = t0 + 21.0,
+    // with HL catching up 200ms later (at t_imp + 0.20, BEFORE t_imp + 0.375!).
+    est.stats.leader = Some(VenueId::Hedge);
+    let t_imp = t0 + 21.0;
+    let p0 = 100.0;
+    let p1 = 100.12;
+    est.on_book(VenueId::Hedge, BookSample::new(t_imp + 0.003, Some(t_imp), p1 * 0.99995, 50.0, p1 * 1.00005, 50.0), &ecfg);
+    // HL is still at p0 at t_imp, then ALREADY jumps to p1 at t_imp + 0.20 (< exec_latency 0.375), and stays flat through horizon!
+    est.on_book(VenueId::Entropy, BookSample::new(t_imp + 0.225, Some(t_imp), p0 * 0.99995, 50.0, p0 * 1.00005, 50.0), &ecfg);
+    for step in 1..=12 {
+        let t = t_imp + step as f64 * 0.2;
+        est.on_book(VenueId::Hedge, BookSample::new(t + 0.003, Some(t), p1 * 0.99995, 50.0, p1 * 1.00005, 50.0), &ecfg);
+        est.on_book(VenueId::Entropy, BookSample::new(t + 0.225, Some(t), p1 * 0.99995, 50.0, p1 * 1.00005, 50.0), &ecfg);
+    }
+    assert!(est.stats.impulse_samples >= 1, "expected settled probe");
+    assert!(est.stats.beta < 0.05, "catch-up at 200ms < 375ms exec_latency must yield ~0 post-latency beta, got {}", est.stats.beta);
+    assert_eq!(est.stats.hit_rate, 0.0, "catch-up before exec_latency must not count as a hit");
+}
+
+#[test]
+fn feed_age_priors_apply_until_min_feed_age_samples_then_switch_to_measured_p50() {
+    let cfg = base_cfg();
+    assert_eq!(cfg.entropy_feed_age_prior_ms, 225.0);
+    assert_eq!(cfg.hedge_feed_age_prior_ms, 5.0);
+    assert_eq!(cfg.min_feed_age_samples, 50);
+
+    let mut est = LeadLagEstimator::new();
+    // 0 samples: uses configured priors (Entropy: 225 + 150 = 375ms, Hedge: 5 + 305 = 310ms).
+    assert!((est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.375).abs() < 1e-9);
+    assert!((est.exec_latency_sec(VenueId::Hedge, &cfg) - 0.310).abs() < 1e-9);
+
+    // 49 samples (< min_feed_age_samples = 50) at 100ms on Entropy: still uses 225ms prior.
+    let t0 = 1_700_000_000.0;
+    for k in 0..49 {
+        let t = t0 + k as f64 * 0.2;
+        est.on_book(
+            VenueId::Entropy,
+            BookSample::new(t + 0.100, Some(t), 99.99, 50.0, 100.01, 50.0),
+            &cfg,
+        );
+    }
+    assert!(
+        (est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.375).abs() < 1e-9,
+        "below min_feed_age_samples must keep prior, got {}",
+        est.exec_latency_sec(VenueId::Entropy, &cfg)
+    );
+
+    // 50th sample arrives at 100ms -> switches to measured p50 (100 + 150 = 250ms).
+    let t50 = t0 + 49.0 * 0.2;
+    est.on_book(
+        VenueId::Entropy,
+        BookSample::new(t50 + 0.100, Some(t50), 99.99, 50.0, 100.01, 50.0),
+        &cfg,
+    );
+    assert!(
+        (est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.250).abs() < 1e-5,
+        "at min_feed_age_samples must switch to measured p50, got {}",
+        est.exec_latency_sec(VenueId::Entropy, &cfg)
+    );
+    // Hedge still has 0 samples -> still uses 5ms prior (5 + 305 = 310ms).
+    assert!((est.exec_latency_sec(VenueId::Hedge, &cfg) - 0.310).abs() < 1e-9);
+
+    // Config validation rejects negative priors and min_feed_age_samples < 1.
+    for bad in [
+        "lead_lag:\n  enabled: true\n  entropy_feed_age_prior_ms: -1\n",
+        "lead_lag:\n  enabled: true\n  hedge_feed_age_prior_ms: -5\n",
+        "lead_lag:\n  enabled: true\n  min_feed_age_samples: 0\n",
+    ] {
+        let root = entropy_arb_rs::config::parse_yaml_py(bad).unwrap();
+        assert!(
+            entropy_arb_rs::config::lead_lag_conf(root.get("lead_lag")).is_err(),
+            "expected error for:\n{bad}"
+        );
+    }
 }

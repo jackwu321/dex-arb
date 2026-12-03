@@ -481,6 +481,9 @@ pub struct EngineState {
     pub markets_ready: bool,
     // ---- halts / counters ----
     pub halted: bool,
+    /// Set by `check_startup_fee_guard` when configured `taker_fee_bps` < live venue taker fee:
+    /// refuses new opens in both strategies while still allowing reducing closes / exits.
+    pub fee_guard_block_opens: bool,
     pub resume_at: Option<f64>,
     pub consec_errors: i64,
     pub one_leg_events: i64,
@@ -579,6 +582,7 @@ impl EngineState {
             band_log_next: 0.0,
             markets_ready: false,
             halted: false,
+            fee_guard_block_opens: false,
             resume_at: None,
             consec_errors: 0,
             one_leg_events: 0,
@@ -753,9 +757,9 @@ impl Engine {
         Rc::new(move |stamp: FrameStamp| {
             if let Some(eng) = me.upgrade() {
                 eng.st.borrow_mut().last_frame = Some(stamp);
-                // Lead-lag needs every BBO tick; `ll_on_book_update` is a no-op when disabled.
+                // Lead-lag needs every BBO tick; `ll_on_book_stamp` is a no-op when disabled.
                 if eng.cfg.borrow().lead_lag.enabled {
-                    eng.ll_on_book_update(stamp.venue, stamp.recv_ts);
+                    eng.ll_on_book_stamp(stamp.venue, stamp.recv_ts, stamp.ex_ts_ms);
                 }
                 eng.update_evt.set();
             }

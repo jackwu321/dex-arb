@@ -515,3 +515,63 @@ fn r_c_unicode_digits_like_python() {
     assert_eq!(entropy_arb_rs::pyfmt::py_float_parse("1.0\u{660}"), Some(1.0));
     assert_eq!(entropy_arb_rs::feeds::chan_id("order_book:\u{664}\u{660}\u{669}\u{667}"), Some(4097));
 }
+
+/// Milestone 1.4: cancelling `TungsteniteTransport::recv()` frequently (like HlBookFeed's 5s app-ping
+/// colliding with the 15s protocol ping, or LighterAccountFeed's 1s recv timeout) must not arm a
+/// phantom pong_deadline or trigger spurious 1011 keepalive timeouts.
+#[tokio::test]
+async fn r_c_keepalive_ping_survives_frequent_recv_cancellation() {
+    use entropy_arb_rs::feeds::{connect_with_timing, WsTiming};
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.expect("accept");
+        let mut ws = tokio_tungstenite::accept_async(tcp).await.expect("handshake");
+        let mut tick = tokio::time::interval(Duration::from_millis(80));
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    if ws.send(Message::text(r#"{"channel":"pong"}"#)).await.is_err() {
+                        break;
+                    }
+                }
+                msg = ws.next() => match msg {
+                    Some(Ok(Message::Ping(p))) => {
+                        if ws.send(Message::Pong(p)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Text(_))) => {}
+                    _ => break,
+                }
+            }
+        }
+    });
+
+    let timing = WsTiming {
+        ping_interval: Duration::from_millis(120),
+        ping_timeout: Duration::from_millis(180),
+        close_timeout: Duration::from_millis(300),
+    };
+    let mut ws = connect_with_timing(&format!("ws://{addr}"), timing).await.expect("connect");
+    let end = std::time::Instant::now() + Duration::from_millis(800);
+    let mut frames = 0usize;
+    while std::time::Instant::now() < end {
+        // Repeatedly cancel recv() on a 40ms cadence (colliding with 120ms ping_interval) and send app pings
+        match tokio::time::timeout(Duration::from_millis(40), ws.recv()).await {
+            Ok(Ok(WsRecv::Text(_))) => frames += 1,
+            Ok(Ok(WsRecv::ClosedOk)) => panic!("unexpected clean close"),
+            Ok(Err(e)) => panic!("unexpected keepalive/ws error: {e}"),
+            Err(_) => {
+                ws.send(r#"{"method": "ping"}"#.to_string()).await.expect("app ping");
+            }
+        }
+    }
+    assert!(frames >= 3, "expected relayed frames while keepalive ran, got {frames}");
+    ws.close().await;
+    server.abort();
+}

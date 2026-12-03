@@ -266,6 +266,20 @@ pub struct LeadLagConf {
     pub max_follower_caught_frac: f64,
     pub min_net_edge_bps: f64,
     pub latency_slip_buffer_bps: f64,
+    /// Expected order-to-fill latency (ms) when Entropy (HL/XYZ) is the follower (Tokyo default 150ms).
+    pub entropy_order_latency_ms: f64,
+    /// Expected order-to-fill latency (ms) when Hedge (Lighter) is the follower (Tokyo default 305ms).
+    pub hedge_order_latency_ms: f64,
+    /// Cold-start prior feed age (ms) for Entropy (HL/XYZ) until `min_feed_age_samples` arrive (Tokyo default 225ms).
+    pub entropy_feed_age_prior_ms: f64,
+    /// Cold-start prior feed age (ms) for Hedge (Lighter) until `min_feed_age_samples` arrive (Tokyo default 5ms).
+    pub hedge_feed_age_prior_ms: f64,
+    /// Minimum exchange-stamped feed-age samples before switching from prior to measured p50 (default 50).
+    pub min_feed_age_samples: i64,
+    /// Max exchange-time age (ms) of the leader's latest sample (0 = off; Tokyo default 1500ms).
+    pub max_leader_ex_age_ms: f64,
+    /// Max exchange-time age (ms) of the follower's latest sample (0 = off; Tokyo default 1500ms).
+    pub max_follower_ex_age_ms: f64,
     pub entry_slippage_bps: f64,
     pub max_follower_spread_bps: f64,
     pub max_leader_spread_bps: f64,
@@ -335,6 +349,13 @@ impl Default for LeadLagConf {
             max_follower_caught_frac: 0.4,
             min_net_edge_bps: 2.0,
             latency_slip_buffer_bps: 1.0,
+            entropy_order_latency_ms: 150.0,
+            hedge_order_latency_ms: 305.0,
+            entropy_feed_age_prior_ms: 225.0,
+            hedge_feed_age_prior_ms: 5.0,
+            min_feed_age_samples: 50,
+            max_leader_ex_age_ms: 1500.0,
+            max_follower_ex_age_ms: 1500.0,
             entry_slippage_bps: 2.0,
             max_follower_spread_bps: 15.0,
             max_leader_spread_bps: 15.0,
@@ -371,6 +392,69 @@ impl Default for LeadLagConf {
     }
 }
 
+impl LeadLagConf {
+    /// Configured order-to-fill latency (seconds) when `follower` receives our order.
+    pub fn order_latency_sec(&self, follower: crate::venue::VenueId) -> f64 {
+        let ms = match follower {
+            crate::venue::VenueId::Entropy => self.entropy_order_latency_ms,
+            crate::venue::VenueId::Hedge => self.hedge_order_latency_ms,
+        };
+        ms.max(0.0) / 1000.0
+    }
+
+    /// Cold-start prior feed age (ms) used for `follower` until `min_feed_age_samples`
+    /// exchange-stamped observations have been collected.
+    pub fn feed_age_prior_ms(&self, follower: crate::venue::VenueId) -> f64 {
+        let ms = match follower {
+            crate::venue::VenueId::Entropy => self.entropy_feed_age_prior_ms,
+            crate::venue::VenueId::Hedge => self.hedge_feed_age_prior_ms,
+        };
+        ms.max(0.0)
+    }
+}
+
+/// Startup live fee check mode (`entropy.fee_guard`, default `auto`):
+/// * `Auto` — block new opens when `configured < live` on `dex: xyz`; warn-only on other dexes (e.g. `io` rebates).
+/// * `Block` — always block new opens when `configured < live` on any dex.
+/// * `Warn` — check and log warning if `configured < live`, never block opens.
+/// * `Off` — skip the startup live fee check entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeeGuardMode {
+    #[default]
+    Auto,
+    Block,
+    Warn,
+    Off,
+}
+
+impl FeeGuardMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "block" => Some(Self::Block),
+            "warn" => Some(Self::Warn),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Block => "block",
+            Self::Warn => "warn",
+            Self::Off => "off",
+        }
+    }
+    /// Whether a fee mismatch (`configured < live`) blocks new opens for `hl_dex`.
+    pub fn should_block(self, hl_dex: &str) -> bool {
+        match self {
+            Self::Auto => hl_dex == "xyz",
+            Self::Block => true,
+            Self::Warn | Self::Off => false,
+        }
+    }
+}
+
 /// config.py:147-258. Field names = Python names. `midline_bps` (and the dual-track fields) are MUTATED
 /// at runtime by the midline code (engine.py:2106-2145), which is why the engine keeps `Config` in a
 /// `RefCell`. Defaults applied by `load_config` are in config.md §2.5.
@@ -392,9 +476,11 @@ pub struct Config {
     pub midline_buy_bps: f64,
     pub close_bps: Option<f64>,
     /// Rolling band (config.py:164-167): upper = lower = band_k x median |premium - midline| over
-    /// `band_window_h`, clamped to [configured band, `band_max_bps`]. None = fixed band.
+    /// `band_window_h`, clamped to [`band_min_bps` (or configured band if None), `band_max_bps`].
+    /// None = fixed band.
     pub band_k: Option<f64>,
     pub band_window_h: f64,
+    pub band_min_bps: Option<f64>,
     pub band_max_bps: f64,
     // sizing
     pub take_fraction: f64,
@@ -488,6 +574,7 @@ pub struct Config {
     pub edge_scale_min_frac: f64,
     pub hl_api_url: String,
     pub hl_ws_url: String,
+    pub fee_guard: FeeGuardMode,
 }
 
 impl Config {
@@ -1203,6 +1290,7 @@ static SCHEMA: &[(&str, &[(&str, SchemaType)])] = &[
             ("close_bps", F),
             ("band_k", F),
             ("band_window_h", F),
+            ("band_min_bps", F),
             ("band_max_bps", F),
             ("no_loss_exit", B),
             ("exit_min_edge_bps", F),
@@ -1214,6 +1302,8 @@ static SCHEMA: &[(&str, &[(&str, SchemaType)])] = &[
         "entropy",
         &[
             ("dex", S),
+            ("ws_url", S),
+            ("fee_guard", S),
             ("taker_fee_bps", F),
             ("maker_fee_bps", F),
             ("max_position_usd", F),
@@ -1355,6 +1445,13 @@ static SCHEMA: &[(&str, &[(&str, SchemaType)])] = &[
             ("max_follower_caught_frac", F),
             ("min_net_edge_bps", F),
             ("latency_slip_buffer_bps", F),
+            ("entropy_order_latency_ms", F),
+            ("hedge_order_latency_ms", F),
+            ("entropy_feed_age_prior_ms", F),
+            ("hedge_feed_age_prior_ms", F),
+            ("min_feed_age_samples", I),
+            ("max_leader_ex_age_ms", F),
+            ("max_follower_ex_age_ms", F),
             ("entry_slippage_bps", F),
             ("max_follower_spread_bps", F),
             ("max_leader_spread_bps", F),
@@ -1458,7 +1555,11 @@ pub fn validate(root: &YamlNode) -> Result<(), ConfigError> {
                 SchemaType::Float => matches!(v2, YamlNode::Int(_) | YamlNode::Float(_)),
                 SchemaType::Int => matches!(v2, YamlNode::Int(_)),
                 SchemaType::Bool => matches!(v2, YamlNode::Bool(_)),
-                SchemaType::Str => matches!(v2, YamlNode::Str(_)),
+                // YAML 1.1 parses unquoted `off` as `Bool(false)`; accept it for `entropy.fee_guard`.
+                SchemaType::Str => {
+                    matches!(v2, YamlNode::Str(_))
+                        || (here2 == "entropy.fee_guard" && matches!(v2, YamlNode::Bool(false)))
+                }
             };
             if !ok {
                 let what = match want {
@@ -1671,6 +1772,10 @@ pub fn load_config(
         _ => None,
     };
     let band_window_h = thr_get_f("band_window_h", 24.0)?;
+    let band_min_bps = match thr.get("band_min_bps") {
+        Some(n) if *n != YamlNode::Null => Some(n.py_float().map_err(other)?),
+        _ => None,
+    };
     let band_max_bps = thr_get_f("band_max_bps", 40.0)?;
     if let Some(bk) = band_k {
         // config.py:472-485: a rolling band that can never move is a typo, not a setting
@@ -1689,13 +1794,33 @@ pub fn load_config(
         if thr_get_b("dual_track", false) {
             return Err(ConfigError("'thresholds.band_k' cannot be combined with dual_track / 滚动带宽不能与 dual_track 同用".into()).into());
         }
-        if band_max_bps < crate::sizing::py_max(upper, lower) {
+        if let Some(bmin) = band_min_bps {
+            if bmin <= 0.0 {
+                return Err(ConfigError(
+                    "'thresholds.band_min_bps' must be > 0 / 必须大于 0".into(),
+                )
+                .into());
+            }
+            if band_max_bps < bmin {
+                return Err(ConfigError(format!(
+                    "'thresholds.band_max_bps' ({}) is below band_min_bps ({}) / band_max_bps 不能小于 band_min_bps",
+                    crate::pyfmt::fmt_g(band_max_bps, 6),
+                    crate::pyfmt::fmt_g(bmin, 6),
+                ))
+                .into());
+            }
+        } else if band_max_bps < crate::sizing::py_max(upper, lower) {
             return Err(ConfigError(format!(
                 "'thresholds.band_max_bps' ({}) is below the configured band / band_max_bps 不能小于 upper_bps/lower_bps",
                 crate::pyfmt::fmt_g(band_max_bps, 6)
             ))
             .into());
         }
+    } else if band_min_bps.is_some() {
+        return Err(ConfigError(
+            "'thresholds.band_min_bps' requires thresholds.band_k / band_min_bps 需要启用 band_k".into(),
+        )
+        .into());
     }
     // PY-QUIRK: config.md §8.10 — NaN passes `upper <= 0` (comparison is False).
     if !lead_lag_enabled && (upper <= 0.0 || lower <= 0.0) {
@@ -1739,6 +1864,29 @@ pub fn load_config(
         )
         .into());
     }
+
+    let hl_ws_url = get_s(&raw, "entropy", "ws_url", HL_WS_URL);
+    if !(hl_ws_url.starts_with("ws://") || hl_ws_url.starts_with("wss://")) {
+        return Err(ConfigError(format!(
+            "'entropy.ws_url' must start with ws:// or wss://, got {}",
+            crate::pyfmt::repr_str(&hl_ws_url)
+        ))
+        .into());
+    }
+    let fee_guard = match raw.get("entropy").and_then(|s| s.get("fee_guard")) {
+        None | Some(YamlNode::Null) => FeeGuardMode::Auto,
+        // YAML 1.1 resolves unquoted `off` to Bool(false)
+        Some(YamlNode::Bool(false)) => FeeGuardMode::Off,
+        Some(node) => {
+            let s = node.py_str();
+            FeeGuardMode::parse(&s).ok_or_else(|| {
+                ConfigError(format!(
+                    "'entropy.fee_guard' must be 'auto', 'block', 'warn', or 'off', got {}",
+                    crate::pyfmt::repr_str(&s)
+                ))
+            })?
+        }
+    };
 
     // 11. Entropy venue
     let entropy_hl_creds = HlCreds {
@@ -1878,6 +2026,7 @@ pub fn load_config(
         close_bps,
         band_k,
         band_window_h,
+        band_min_bps,
         band_max_bps,
         take_fraction,
         max_order_notional: get_f(&raw, "sizing", "max_order_notional_usd", 500.0)?,
@@ -1958,7 +2107,8 @@ pub fn load_config(
         take_profit_margin_bps,
         hard_cap_usd: 0.0,
         hl_api_url: HL_API_URL.to_string(),
-        hl_ws_url: HL_WS_URL.to_string(),
+        hl_ws_url,
+        fee_guard,
     };
     Ok(cfg)
 }
@@ -2201,6 +2351,15 @@ pub fn lead_lag_conf(section: Option<&YamlNode>) -> Result<LeadLagConf, ConfigEr
             "max_follower_caught_frac" => c.max_follower_caught_frac = f()?,
             "min_net_edge_bps" => c.min_net_edge_bps = f()?,
             "latency_slip_buffer_bps" => c.latency_slip_buffer_bps = f()?,
+            "entropy_order_latency_ms" => c.entropy_order_latency_ms = f()?,
+            "hedge_order_latency_ms" => c.hedge_order_latency_ms = f()?,
+            "entropy_feed_age_prior_ms" => c.entropy_feed_age_prior_ms = f()?,
+            "hedge_feed_age_prior_ms" => c.hedge_feed_age_prior_ms = f()?,
+            "min_feed_age_samples" => {
+                c.min_feed_age_samples = v.py_int().map_err(|e| ConfigError(format!("{k}: {e}")))?
+            }
+            "max_leader_ex_age_ms" => c.max_leader_ex_age_ms = f()?,
+            "max_follower_ex_age_ms" => c.max_follower_ex_age_ms = f()?,
             "entry_slippage_bps" => c.entry_slippage_bps = f()?,
             "max_follower_spread_bps" => c.max_follower_spread_bps = f()?,
             "max_leader_spread_bps" => c.max_leader_spread_bps = f()?,
@@ -2363,11 +2522,22 @@ pub fn lead_lag_conf(section: Option<&YamlNode>) -> Result<LeadLagConf, ConfigEr
             "lead_lag.min_impulse_zscore must be >= 0".into(),
         ));
     }
-    if c.min_grid_samples < 1 || c.min_basis_samples < 1 || c.min_impulse_samples < 1
-        || c.empirical_max_events < 1
+    if !(c.entropy_order_latency_ms >= 0.0
+        && c.hedge_order_latency_ms >= 0.0
+        && c.entropy_feed_age_prior_ms >= 0.0
+        && c.hedge_feed_age_prior_ms >= 0.0
+        && c.max_leader_ex_age_ms >= 0.0
+        && c.max_follower_ex_age_ms >= 0.0)
     {
         return Err(ConfigError(
-            "lead_lag: min_grid_samples, min_basis_samples, min_impulse_samples and empirical_max_events must be >= 1".into(),
+            "lead_lag: order_latency_ms, feed_age_prior_ms and max_*_ex_age_ms must be >= 0".into(),
+        ));
+    }
+    if c.min_grid_samples < 1 || c.min_basis_samples < 1 || c.min_impulse_samples < 1
+        || c.empirical_max_events < 1 || c.min_feed_age_samples < 1
+    {
+        return Err(ConfigError(
+            "lead_lag: min_grid_samples, min_basis_samples, min_impulse_samples, empirical_max_events and min_feed_age_samples must be >= 1".into(),
         ));
     }
     Ok(c)

@@ -25,8 +25,9 @@ impl Engine {
         self.cfg.borrow().lead_lag.clone()
     }
 
-    /// Feed callback hook: record one BBO sample. Synchronous (called from the feeds' notify).
-    pub fn ll_on_book_update(&self, venue: VenueId, now: f64) {
+    /// Feed callback hook: record one BBO sample with optional exchange timestamp (ms).
+    /// Synchronous (called from the feeds' notify).
+    pub fn ll_on_book_stamp(&self, venue: VenueId, recv_ts: f64, ex_ts_ms: Option<i64>) {
         let cfg = self.cfg.borrow();
         if !cfg.lead_lag.enabled {
             return;
@@ -34,12 +35,17 @@ impl Engine {
         let sample = {
             let b = self.v(venue).book();
             let b = b.borrow();
-            BookSample::from_book(&b, now)
+            BookSample::from_book(&b, recv_ts, ex_ts_ms)
         };
         let Some(sample) = sample else { return };
         let mut ll = self.ll.borrow_mut();
         ll.estimator.on_book(venue, sample, &cfg.lead_lag);
-        ll.last_book_ts = now;
+        ll.last_book_ts = recv_ts;
+    }
+
+    /// Convenience wrapper when no exchange timestamp is supplied (tests / legacy callers).
+    pub fn ll_on_book_update(&self, venue: VenueId, now: f64) {
+        self.ll_on_book_stamp(venue, now, None);
     }
 
     fn ll_skiplog(&self, what: &str, reason: SkipReason) {
@@ -130,6 +136,11 @@ impl Engine {
             self.ll_skiplog("entry", SkipReason::Halted);
             return Ok(());
         }
+        if self.st.borrow().fee_guard_block_opens {
+            self.ll.borrow_mut().armed = None;
+            self.ll_skiplog("entry", SkipReason::FeeGuard);
+            return Ok(());
+        }
         if cooldown || blocked {
             // Any early skip must clear a stale arm timestamp, otherwise an old armed_since can satisfy
             // the persistence window on the next eligible tick without a continuous signal.
@@ -197,20 +208,20 @@ impl Engine {
             return Ok(());
         }
         let source = PriceSource::parse(&cfg.price_source);
-        let now_imp = now - cfg.impulse_window_sec;
-
-        let (leader_px, leader_prev) = {
+        let (leader_sample, leader_prev) = {
             let ll = self.ll.borrow();
-            (
-                ll.estimator.latest(leader).map(|s| s.px(source)),
-                ll.estimator.price_at(leader, now_imp, source),
-            )
+            let ls = ll.estimator.latest(leader);
+            let prev = ls.and_then(|s| ll.estimator.price_at(leader, s.ts - cfg.impulse_window_sec, source));
+            (ls, prev)
         };
-        let (Some(leader_px), Some(leader_prev)) = (leader_px, leader_prev) else {
+        let (Some(leader_sample), Some(leader_prev)) = (leader_sample, leader_prev) else {
             self.ll.borrow_mut().armed = None;
             self.ll_skiplog("entry", SkipReason::NoImpulse);
             return Ok(());
         };
+        let leader_px = leader_sample.px(source);
+        let leader_ts = leader_sample.ts;
+        let now_imp = leader_ts - cfg.impulse_window_sec;
         if !(leader_prev > 0.0) {
             self.ll.borrow_mut().armed = None;
             return Ok(());
@@ -224,21 +235,22 @@ impl Engine {
         let side = if raw_delta > 0.0 { 1 } else { -1 };
         let leader_delta = raw_delta * side as f64;
 
-        // Follower move over the same window and the leader retrace from its extreme.
-        let (follower_now, follower_prev, extreme) = {
+        // Follower move over the same exchange-time window and the leader retrace from its extreme.
+        let (follower_sample, follower_prev, extreme) = {
             let ll = self.ll.borrow();
             (
-                ll.estimator.latest(follower).map(|s| s.px(source)),
+                ll.estimator.latest(follower),
                 ll.estimator.price_at(follower, now_imp, source),
                 ll.estimator
-                    .extreme_in(leader, now_imp, now, source, side == 1),
+                    .extreme_in(leader, now_imp, leader_ts, source, side == 1),
             )
         };
-        let (Some(follower_now), Some(follower_prev)) = (follower_now, follower_prev) else {
+        let (Some(follower_sample), Some(follower_prev)) = (follower_sample, follower_prev) else {
             self.ll.borrow_mut().armed = None;
             self.ll_skiplog("entry", SkipReason::NoImpulse);
             return Ok(());
         };
+        let follower_now = follower_sample.px(source);
         if !(follower_prev > 0.0) {
             self.ll.borrow_mut().armed = None;
             return Ok(());
@@ -301,17 +313,42 @@ impl Engine {
             } else {
                 hgap
             };
+            let leader_ex_ok = match leader_sample.ex_ts {
+                Some(ex) if cfg.max_leader_ex_age_ms > 0.0 => {
+                    (now - ex) * 1000.0 <= cfg.max_leader_ex_age_ms
+                }
+                _ => true,
+            };
+            let follower_ex_ok = match follower_sample.ex_ts {
+                Some(ex) if cfg.max_follower_ex_age_ms > 0.0 => {
+                    (now - ex) * 1000.0 <= cfg.max_follower_ex_age_ms
+                }
+                _ => true,
+            };
             (
-                lb.is_fresh(staleness) && lb.data_fresh(lg, dlag),
+                lb.is_fresh(staleness) && lb.data_fresh(lg, dlag) && leader_ex_ok,
                 lb.mid()
                     .map(|m| (lb.best_ask().unwrap_or(m) - lb.best_bid().unwrap_or(m)) / m * 1e4)
                     .unwrap_or(1e9),
-                fb.is_fresh(staleness) && fb.data_fresh(fg, dlag),
+                fb.is_fresh(staleness) && fb.data_fresh(fg, dlag) && follower_ex_ok,
                 fb.mid()
                     .map(|m| (fb.best_ask().unwrap_or(m) - fb.best_bid().unwrap_or(m)) / m * 1e4)
                     .unwrap_or(1e9),
             )
         };
+        let (exec_latency_sec, catchup_lag_sec, eff_beta) = {
+            let ll = self.ll.borrow();
+            (
+                ll.estimator.exec_latency_sec(follower, &cfg),
+                ll.estimator.catchup_lag_sec(leader, &cfg),
+                ll.estimator.effective_beta(leader, &cfg),
+            )
+        };
+        let expected_remaining_move_bps = eff_beta * disloc;
+        let min_required_move_bps = follower_spread
+            + 2.0 * self.v(follower).fee_bps()
+            + cfg.latency_slip_buffer_bps
+            + cfg.min_net_edge_bps;
         let ctx = EntryCtx {
             leader_delta_bps: leader_delta,
             vol_lead_bps: vol_lead,
@@ -323,6 +360,10 @@ impl Engine {
             leader_fresh,
             follower_fresh,
             empirical_ok,
+            catchup_lag_sec,
+            exec_latency_sec,
+            expected_remaining_move_bps,
+            min_required_move_bps,
         };
         let armed = self.ll.borrow().armed;
         let armed_since = armed.filter(|(_, s)| *s == side).map(|(t, _)| t);
@@ -409,7 +450,7 @@ impl Engine {
             bids: &bids,
             entry_fee_bps: self.v(follower).fee_bps(),
             exit_fee_bps: self.v(follower).fee_bps(),
-            beta: snap.beta,
+            beta: eff_beta,
             disloc_bps: disloc,
             notional_cap,
             size_step: step,
@@ -1176,13 +1217,25 @@ impl Engine {
             ),
             None => "flat".to_string(),
         };
+        let age_e = if s.feed_age_entropy_samples > 0 {
+            format!("{:.0}/{:.0}ms", s.feed_age_entropy_p50_ms, s.feed_age_entropy_p90_ms)
+        } else {
+            "-".to_string()
+        };
+        let age_h = if s.feed_age_hedge_samples > 0 {
+            format!("{:.0}/{:.0}ms", s.feed_age_hedge_p50_ms, s.feed_age_hedge_p90_ms)
+        } else {
+            "-".to_string()
+        };
         format!(
-            " | LL leader {} llr {:.2}/{:.2} beta {:.2} hit {:.2} pos {} trades {} daily ${:.2}{}",
+            " | LL leader {} llr {:.2}/{:.2} beta {:.2} hit {:.2} age E {} H {} pos {} trades {} daily ${:.2}{}",
             leader,
             s.llr_eh,
             s.llr_he,
             s.beta,
             s.hit_rate,
+            age_e,
+            age_h,
             pos,
             ll.trades,
             ll.daily_realized_pnl,

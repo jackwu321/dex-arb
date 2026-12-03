@@ -299,6 +299,12 @@ pub trait Venue {
     // ---- startup -------------------------------------------------------------------------------
     /// Market metadata (HL perpDexs/meta; Lighter orderBooks + orderBookDetails with 3 retries).
     async fn load_market(&self) -> Result<(), VenueError>;
+    /// Live effective taker fee in bps from exchange metadata when available (e.g. HL builder dex
+    /// `growthMode` / `deployerFeeScale`). `Ok(None)` means no live fee check is defined for this
+    /// venue. Default: `Ok(None)`.
+    async fn fetch_live_taker_fee_bps(&self) -> Result<Option<f64>, VenueError> {
+        Ok(None)
+    }
     /// LIVE only. Synchronous (Lighter `CheckClient` does blocking network I/O, exactly like Python).
     fn init_signer(&self) -> Result<(), VenueError>;
     /// HL userRole check (agent of the account); Lighter no-op.

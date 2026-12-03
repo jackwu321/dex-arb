@@ -965,7 +965,10 @@ impl Engine {
         let raw: Vec<f64> = st.dev_hist.iter().map(|(_, d)| *d).collect();
         let med_dev = raw[py_sort_order(&raw)[raw.len() / 2]];
         let n = raw.len();
-        let (floor_u, floor_l) = st.band_floor;
+        let (floor_u, floor_l) = match cfg.band_min_bps {
+            Some(min_bps) => (min_bps, min_bps),
+            None => st.band_floor,
+        };
         let upper = py_round(py_max(floor_u, py_min(cfg.band_max_bps, band_k * med_dev)), 2);
         let lower = py_round(py_max(floor_l, py_min(cfg.band_max_bps, band_k * med_dev)), 2);
         if (upper - cfg.upper_bps).abs() >= 0.05 || (lower - cfg.lower_bps).abs() >= 0.05 {

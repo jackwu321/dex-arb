@@ -245,6 +245,7 @@ fn make_cfg(midline: f64, upper: f64, lower: f64, quiet: f64, dir: &std::path::P
         close_bps: None,
         band_k: None,
         band_window_h: 24.0,
+        band_min_bps: None,
         band_max_bps: 40.0,
         take_fraction: 0.5,
         max_order_notional: 500.0,
@@ -319,6 +320,7 @@ fn make_cfg(midline: f64, upper: f64, lower: f64, quiet: f64, dir: &std::path::P
         edge_scale_min_frac: 0.3,
         hl_api_url: "https://api.hyperliquid.xyz".to_string(),
         hl_ws_url: "wss://api.hyperliquid.xyz/ws".to_string(),
+        fee_guard: entropy_arb_rs::config::FeeGuardMode::Auto,
     }
 }
 
