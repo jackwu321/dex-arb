@@ -277,8 +277,12 @@ pub trait Venue {
     fn kind(&self) -> VenueKind;
     /// `conf.symbol` (only the `pair ...` log line uses it).
     fn symbol(&self) -> &str;
-    /// `conf.fee_bps` (0.1 / 0.0).
+    /// `conf.fee_bps` (0.1 / 0.0): the taker fee.
     fn fee_bps(&self) -> f64;
+    /// `conf.maker_fee_bps` (default 0.0). v1 sends taker IOC only; kept for the lead-lag cost ledger.
+    fn maker_fee_bps(&self) -> f64 {
+        0.0
+    }
     /// `conf.orders_per_min` (60 / 10).
     fn orders_per_min(&self) -> u32;
     /// `conf.cap_usd` at construction (the engine copies it into `VenueState.cap_usd`).
@@ -295,6 +299,12 @@ pub trait Venue {
     // ---- startup -------------------------------------------------------------------------------
     /// Market metadata (HL perpDexs/meta; Lighter orderBooks + orderBookDetails with 3 retries).
     async fn load_market(&self) -> Result<(), VenueError>;
+    /// Live effective taker fee in bps from exchange metadata when available (e.g. HL builder dex
+    /// `growthMode` / `deployerFeeScale`). `Ok(None)` means no live fee check is defined for this
+    /// venue. Default: `Ok(None)`.
+    async fn fetch_live_taker_fee_bps(&self) -> Result<Option<f64>, VenueError> {
+        Ok(None)
+    }
     /// LIVE only. Synchronous (Lighter `CheckClient` does blocking network I/O, exactly like Python).
     fn init_signer(&self) -> Result<(), VenueError>;
     /// HL userRole check (agent of the account); Lighter no-op.

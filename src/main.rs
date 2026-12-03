@@ -113,6 +113,10 @@ pub struct Cli {
     /// SHADOW: simulated Lighter order latency (ms) before the book walk.
     #[arg(long, default_value_t = 0.0)]
     pub sim_latency_hedge_ms: f64,
+    /// SHADOW: add each venue's measured feed age (`OrderBook::lag_sec`) to its simulated order
+    /// latency so ShadowVenue walks the book a real order meets (Tokyo: e.g. 150ms + ~225ms HL age).
+    #[arg(long, alias = "sim-latency-feed-comp")]
+    pub sim_feed_comp: bool,
     /// SHADOW: disable the mirror task (positions/lots from live).
     #[arg(long)]
     pub no_mirror: bool,
@@ -137,6 +141,9 @@ pub struct Cli {
     /// Accepted for CLI parity with main.py (dashboard language); ignored.
     #[arg(long)]
     pub cn: bool,
+    /// Override Hyperliquid WebSocket URL (e.g. ws://127.0.0.1:8787 for local hl-hub).
+    #[arg(long)]
+    pub hl_ws_url: Option<String>,
     /// LIVE only: check keys, signers, identities and positions, then exit (no leverage call, no order).
     #[arg(long)]
     pub preflight: bool,
@@ -271,6 +278,7 @@ pub struct Hooks {
 /// Everything after the config + logging setup that runs on the single-threaded runtime.
 async fn amain(cfg: config::Config, cli: Cli, mode: RunMode, paths: PathPlan, hooks: Hooks) -> Result<(), StartupError> {
     let Hooks { make_venue, on_engine } = hooks;
+    let ll_enabled = cfg.lead_lag.enabled;
     let (entropy, hedge) = match &make_venue {
         Some(mk) => (mk(VenueId::Entropy, &cfg.entropy, &cfg)?, mk(VenueId::Hedge, &cfg.hedge, &cfg)?),
         None => {
@@ -286,13 +294,19 @@ async fn amain(cfg: config::Config, cli: Cli, mode: RunMode, paths: PathPlan, ho
         let sim = SimParams {
             latency_entropy_sec: cli.sim_latency_entropy_ms.max(0.0) / 1000.0,
             latency_hedge_sec: cli.sim_latency_hedge_ms.max(0.0) / 1000.0,
+            feed_age_comp: cli.sim_feed_comp,
         };
         (ShadowVenue::wrap(entropy, sim), ShadowVenue::wrap(hedge, sim))
     } else {
         (entropy, hedge)
     };
     let eng = Engine::new(cfg, mode, paths, entropy, hedge)?;
-    if mode.is_shadow() && !cli.no_mirror && !cli.record_only {
+    if mode.is_shadow() && ll_enabled {
+        // Lead-lag keeps its own simulated book: never let the live-bot mirror overwrite it with chain
+        // positions (the strategy is standalone in --shadow).
+        log_info!(entropy_arb_rs::logfmt::names::SHADOW, "[SHADOW] lead-lag standalone simulation (mirror disabled)");
+    }
+    if mode.is_shadow() && !cli.no_mirror && !cli.record_only && !ll_enabled {
         if let (Some(t), Some(l)) = (eng.paths.live_trades_csv.clone(), eng.paths.live_lots_json.clone()) {
             let mut mc = MirrorConfig::new(t, l);
             mc.interval_sec = cli.mirror_interval_sec;
@@ -304,7 +318,8 @@ async fn amain(cfg: config::Config, cli: Cli, mode: RunMode, paths: PathPlan, ho
         }
     }
     // SHADOW live-log harness (DESIGN §12.24): midline mirror and/or the mirror guard's live-log input.
-    if mode.is_shadow() && !cli.record_only {
+    // Lead-lag does not use the midline, so the harness is disabled with the mirror.
+    if mode.is_shadow() && !cli.record_only && !ll_enabled {
         let guard_on = eng.mirror_cfg.borrow().as_ref().is_some_and(|m| m.live_guard.is_some());
         if let (true, Some(log)) = (guard_on || !cli.no_mirror_midline, eng.paths.live_console_log.clone()) {
             let h = Harness::new(HarnessConfig::new(log, !cli.no_mirror_midline), &eng.cfg.borrow());
@@ -346,6 +361,15 @@ pub fn run_with(cli: Cli, mode: RunMode, hooks: Hooks) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Some(url) = &cli.hl_ws_url {
+        if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+            logfmt::print_stderr(&format!(
+                "config error: --hl-ws-url must start with ws:// or wss://, got {url:?}"
+            ));
+            return ExitCode::from(2);
+        }
+        cfg.hl_ws_url = url.clone();
+    }
     if mode.is_shadow() {
         if let (Some(a), Some(i)) = (&cli.hl_address, cli.lighter_account_index) {
             config::inject_read_identity(&mut cfg, a, i);

@@ -1332,6 +1332,9 @@ impl Venue for LighterVenue {
     fn fee_bps(&self) -> f64 {
         self.conf.fee_bps
     }
+    fn maker_fee_bps(&self) -> f64 {
+        self.conf.maker_fee_bps
+    }
     fn orders_per_min(&self) -> u32 {
         self.conf.orders_per_min.max(0) as u32
     }

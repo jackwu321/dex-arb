@@ -108,6 +108,9 @@ impl Engine {
     }
     /// `_maybe_hedge()` (engine.py:1680-1691): pending read or unknown outcome -> `_reconcile_evt.set()`.
     pub async fn maybe_hedge(self: &Rc<Self>) -> PyResult<()> {
+        if self.cfg.borrow().lead_lag.enabled {
+            return Ok(()); // lead-lag is directional by design: the follower leg is not hedged
+        }
         if self.cfg.borrow().single_leg.enabled {
             return Ok(()); // naked by design (not the default setup)
         }

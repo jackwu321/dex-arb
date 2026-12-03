@@ -579,6 +579,7 @@ mod lots_handoff {
             label: label.into(),
             symbol: "TKN".into(),
             fee_bps: 0.0,
+            maker_fee_bps: 0.0,
             cap_usd: 1000.0,
             orders_per_min: 30,
             hl_dex: "io".into(),
@@ -611,6 +612,7 @@ mod lots_handoff {
             close_bps: None,
             band_k: None,
             band_window_h: 24.0,
+            band_min_bps: None,
             band_max_bps: 40.0,
             take_fraction: 0.5,
             max_order_notional: 500.0,
@@ -670,6 +672,7 @@ mod lots_handoff {
             log_file: dir.join("engine.log").display().to_string(),
             risk: RiskConf::default(),
             single_leg: SingleLegConf::default(),
+            lead_lag: Default::default(),
             no_loss_exit: true,
             exit_min_edge_bps: 0.5,
             take_profit_bps: 0.0,
@@ -684,6 +687,7 @@ mod lots_handoff {
             edge_scale_min_frac: 0.3,
             hl_api_url: "https://api.hyperliquid.xyz".into(),
             hl_ws_url: "wss://api.hyperliquid.xyz/ws".into(),
+            fee_guard: entropy_arb_rs::config::FeeGuardMode::Auto,
         }
     }
 

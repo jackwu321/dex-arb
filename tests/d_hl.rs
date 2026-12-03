@@ -10,7 +10,9 @@
 
 use entropy_arb_rs::config::{ConfVenueKind, HlCreds, VenueConf};
 use entropy_arb_rs::logfmt;
-use entropy_arb_rs::venue::hl::{ExchangeOutcome, HlVenue, NO_SIGNER_REFUSAL};
+use entropy_arb_rs::venue::hl::{
+    live_fee_from_meta, parse_asset_live_fee, ExchangeOutcome, HlVenue, NO_SIGNER_REFUSAL,
+};
 use entropy_arb_rs::venue::hl_sign::{
     self, action_hash, action_hash_bytes, exchange_body, float_to_wire, l1_digest, l1_domain_separator, l1_struct_hash,
     msgpack_value, py_json_dumps, sign_l1_action, Action, Cloid, CloidCounter, HlAccount, NonceAllocator, OrderWire, Wallet,
@@ -637,6 +639,7 @@ fn conf(symbol: &str, creds: Option<HlCreds>) -> VenueConf {
         label: "ENTROPY".into(),
         symbol: symbol.into(),
         fee_bps: 0.1,
+        maker_fee_bps: 0.0,
         cap_usd: 2450.0,
         orders_per_min: 60,
         hl_dex: "io".into(),
@@ -1408,6 +1411,7 @@ async fn load_market_xyz_dex() {
             label: "XYZ".into(),
             symbol: "TKN".into(),
             fee_bps: 0.9,
+            maker_fee_bps: 0.0,
             cap_usd: 1000.0,
             orders_per_min: 120,
             hl_dex: "xyz".into(),
@@ -1451,6 +1455,101 @@ async fn load_market_xyz_dex() {
         // Test fetch_position sends correct dex parameter
         let pos = v.fetch_position().await.unwrap();
         assert_eq!(pos, 1.5);
+    })
+    .await
+}
+
+#[test]
+fn xyz_meta_live_fee_parsing_rules() {
+    let meta = json!({
+        "universe": [
+            {"name": "xyz:NVDA", "szDecimals": 3, "maxLeverage": 10, "growthMode": "enabled", "deployerFeeScale": "1.0"},
+            {"name": "xyz:MSTR", "szDecimals": 3, "maxLeverage": 10, "onlyIsolated": true, "deployerFeeScale": "1.0"},
+            {"name": "xyz:ZERO", "szDecimals": 2, "maxLeverage": 5, "growthMode": "enabled", "deployerFeeScale": "0.0"},
+            {"name": "xyz:DIS", "szDecimals": 2, "maxLeverage": 5, "growthMode": "disabled", "deployerFeeScale": "0.0"}
+        ]
+    });
+    let nvda = live_fee_from_meta(&meta, "xyz", "NVDA").expect("nvda");
+    assert!(nvda.growth_mode_enabled);
+    assert!((nvda.deployer_fee_scale - 1.0).abs() < 1e-12);
+    assert!((nvda.effective_taker_fee_bps - 0.9).abs() < 1e-12);
+
+    let mstr = live_fee_from_meta(&meta, "xyz", "MSTR").expect("mstr");
+    assert!(!mstr.growth_mode_enabled);
+    assert!((mstr.effective_taker_fee_bps - 9.0).abs() < 1e-12);
+
+    let zero = live_fee_from_meta(&meta, "xyz", "ZERO").expect("zero");
+    assert!(zero.growth_mode_enabled);
+    assert!((zero.effective_taker_fee_bps - 0.45).abs() < 1e-12);
+
+    let dis = live_fee_from_meta(&meta, "xyz", "DIS").expect("dis");
+    assert!(!dis.growth_mode_enabled);
+    assert!((dis.effective_taker_fee_bps - 4.5).abs() < 1e-12);
+
+    // Missing deployerFeeScale defaults to 1.0 -> 9.0 bps without growthMode
+    let fallback = parse_asset_live_fee(&json!({"name": "xyz:FOO"}));
+    assert!(!fallback.growth_mode_enabled);
+    assert!((fallback.effective_taker_fee_bps - 9.0).abs() < 1e-12);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn hl_venue_fetch_live_taker_fee_bps_xyz_growth_mode() {
+    use entropy_arb_rs::venue;
+    run_local(async {
+        let fake = fake_server(Rc::new(|_p, b| match b["type"].as_str() {
+            Some("perpDexs") => Reply::Json(200, json!([null, {"name": "xyz"}, {"name": "io"}])),
+            Some("meta") if b["dex"].as_str() == Some("xyz") => Reply::Json(
+                200,
+                json!({"universe": [
+                    {"name": "xyz:NVDA", "szDecimals": 3, "maxLeverage": 10, "growthMode": "enabled", "deployerFeeScale": "1.0"},
+                    {"name": "xyz:MSTR", "szDecimals": 3, "maxLeverage": 10, "deployerFeeScale": "1.0"}
+                ]}),
+            ),
+            _ => Reply::Json(400, json!({"error": "unexpected"})),
+        }))
+        .await;
+
+        let make = |sym: &str| {
+            let conf = VenueConf {
+                key: "entropy".into(),
+                kind: ConfVenueKind::Hl,
+                label: "XYZ".into(),
+                symbol: sym.into(),
+                fee_bps: 0.9,
+                maker_fee_bps: 0.0,
+                cap_usd: 1000.0,
+                orders_per_min: 120,
+                hl_dex: "xyz".into(),
+                hl_creds: None,
+                lighter_profile: None,
+                lighter_creds: None,
+                var_wallet: None,
+                var_ws_port: 8776,
+                var_rest_port: 8777,
+                var_cmd_port: 8778,
+                var_size_decimals: 2,
+                var_max_slippage: 0.001,
+            };
+            HlVenue::new(
+                VenueId::Entropy,
+                conf,
+                fake.base.clone(),
+                fake.base.replacen("http://", "ws://", 1),
+                venue::make_http_client().unwrap(),
+                5.0,
+                true,
+            )
+        };
+
+        let v_nvda = make("NVDA");
+        v_nvda.load_market().await.unwrap();
+        let f_nvda = v_nvda.fetch_live_taker_fee_bps().await.unwrap().expect("nvda live fee");
+        assert!((f_nvda - 0.9).abs() < 1e-12);
+
+        let v_mstr = make("MSTR");
+        v_mstr.load_market().await.unwrap();
+        let f_mstr = v_mstr.fetch_live_taker_fee_bps().await.unwrap().expect("mstr live fee");
+        assert!((f_mstr - 9.0).abs() < 1e-12);
     })
     .await
 }

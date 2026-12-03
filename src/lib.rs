@@ -32,6 +32,9 @@ pub mod venue;
 // [F]/[G] engine (struct + state in engine/mod.rs is architect-owned)
 pub mod engine;
 
+// Lead-lag directional arbitrage (independent module; opt-in via `lead_lag.enabled`)
+pub mod lead_lag;
+
 // [H] risk model, recorder, telemetry, shadow wrapper + mirror
 pub mod recorder;
 pub mod risk;

@@ -66,6 +66,11 @@ impl Engine {
         // `if hedge.kind == "hl": share_nonces_with` and the shared-account guard: NOT USED BY the default setup (Lighter).
 
         self.set_pair_constants();
+        let ll_enabled = self.cfg.borrow().lead_lag.enabled;
+        if ll_enabled {
+            self.ll_init().await;
+        }
+        self.check_startup_fee_guard().await;
 
         if self.mode.is_shadow() {
             // DEVIATION: DESIGN §12.23 — the shadow never sends an order; its own banner instead of LIVE's.
@@ -116,7 +121,7 @@ impl Engine {
             (parts.join(" "), 0.0 + st.v[0].position + st.v[1].position)
         };
         log_info!(ENGINE, "starting positions: %s (net %+.6g)", pos_text, net);
-        if no_loss_exit {
+        if no_loss_exit && !ll_enabled {
             self.lots_init().await;
         }
         if dynamic_caps {
@@ -130,7 +135,7 @@ impl Engine {
             st.v[1].cap_usd = 0.0;
         }
 
-        if net.abs() > self.net_tol() {
+        if !ll_enabled && net.abs() > self.net_tol() {
             self.reconcile_evt.set(); // 11-13 review: do not sit on a naked leg for a whole reconcile interval
         }
         let tasks = self.start_tasks();
@@ -176,6 +181,84 @@ impl Engine {
         );
     }
 
+    /// Startup live fee guard (both strategies): compare each venue's configured `taker_fee_bps`
+    /// against its live effective taker fee (e.g. HL `xyz` `growthMode` / `deployerFeeScale`).
+    /// Controlled by `entropy.fee_guard`:
+    /// * `auto` (default): block new opens on `dex: xyz`, warn-only on other dexes (e.g. `io` rebates)
+    /// * `block`: always block new opens on any dex
+    /// * `warn`: log warning only, never block opens
+    /// * `off`: skip the check completely
+    /// Closes/exits remain allowed when blocked. Errors from the live lookup warn only.
+    pub async fn check_startup_fee_guard(&self) {
+        let mode = self.cfg.borrow().fee_guard;
+        if mode == crate::config::FeeGuardMode::Off {
+            return;
+        }
+        for id in VenueId::ALL {
+            let v = Rc::clone(self.v(id));
+            let configured = v.fee_bps();
+            let hl_dex = {
+                let cfg = self.cfg.borrow();
+                match id {
+                    VenueId::Entropy => cfg.entropy.hl_dex.clone(),
+                    VenueId::Hedge => cfg.hedge.hl_dex.clone(),
+                }
+            };
+            match v.fetch_live_taker_fee_bps().await {
+                Ok(Some(live_bps)) => {
+                    if configured + 1e-6 < live_bps {
+                        if mode.should_block(&hl_dex) {
+                            self.st.borrow_mut().fee_guard_block_opens = true;
+                            log_warning!(
+                                ENGINE,
+                                "[FEE-GUARD] %s(%s) configured taker_fee_bps=%.2f < live %.2f bps (dex=%s, fee_guard=%s) — refusing NEW OPENS (closes still allowed)",
+                                v.name(),
+                                v.symbol(),
+                                configured,
+                                live_bps,
+                                hl_dex,
+                                mode.as_str()
+                            );
+                        } else {
+                            log_warning!(
+                                ENGINE,
+                                "[FEE-GUARD] %s(%s) configured taker_fee_bps=%.2f < live %.2f bps (dex=%s, fee_guard=%s) — warning only (opens still allowed)",
+                                v.name(),
+                                v.symbol(),
+                                configured,
+                                live_bps,
+                                hl_dex,
+                                mode.as_str()
+                            );
+                        }
+                    } else {
+                        log_info!(
+                            ENGINE,
+                            "[FEE-GUARD] %s(%s) fee check ok: configured=%.2f bps >= live=%.2f bps (dex=%s, fee_guard=%s)",
+                            v.name(),
+                            v.symbol(),
+                            configured,
+                            live_bps,
+                            hl_dex,
+                            mode.as_str()
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log_warning!(
+                        ENGINE,
+                        "[FEE-GUARD] %s(%s) live fee check failed (%s) — continuing with configured=%.2f bps",
+                        v.name(),
+                        v.symbol(),
+                        e.py_repr(),
+                        configured
+                    );
+                }
+            }
+        }
+    }
+
     /// Task layout (engine-1.md §5.4), creation order: venue feed tasks (entropy, hedge), recorder,
     /// telemetry (also creates `self.telemetry`), strategy, midline, balances, keepalive, status, reconcile;
     /// then (SHADOW) the mirror. Returns the named tasks for shutdown.
@@ -205,8 +288,12 @@ impl Engine {
         tasks.push(spawn_named("telemetry", async move { eng.telemetry_loop().await }));
         let eng = Rc::clone(self);
         tasks.push(spawn_named("strategy", async move { eng.strategy_loop().await }));
-        let eng = Rc::clone(self);
-        tasks.push(spawn_named("midline", async move { eng.midline_loop().await }));
+        if self.cfg.borrow().lead_lag.enabled {
+            log_warning!(ENGINE, "[LL] midline band task not started (lead-lag does not use the midline)");
+        } else {
+            let eng = Rc::clone(self);
+            tasks.push(spawn_named("midline", async move { eng.midline_loop().await }));
+        }
         let eng = Rc::clone(self);
         tasks.push(spawn_named("balances", async move { eng.balance_loop().await }));
         let eng = Rc::clone(self);

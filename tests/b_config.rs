@@ -94,6 +94,24 @@ fn test_example_config_loads() {
 }
 
 #[test]
+fn test_lead_lag_example_config_loads() {
+    let cfg = load_config(
+        &repo().join("config-lead-lag.example.yaml"),
+        &EnvSource::None,
+        "ABC",
+        "lighter",
+    )
+    .expect("lead-lag example");
+    assert!(cfg.lead_lag.enabled);
+    assert_eq!(cfg.lead_lag.entropy_order_latency_ms, 150.0);
+    assert_eq!(cfg.lead_lag.hedge_order_latency_ms, 305.0);
+    assert_eq!(cfg.lead_lag.entropy_feed_age_prior_ms, 225.0);
+    assert_eq!(cfg.lead_lag.hedge_feed_age_prior_ms, 5.0);
+    assert_eq!(cfg.lead_lag.min_feed_age_samples, 50);
+    assert_eq!(cfg.fee_guard, config::FeeGuardMode::Auto);
+}
+
+#[test]
 fn test_minimal_defaults() {
     let cfg = load(MINIMAL, "ABC", "lighter").expect("loads");
     assert!(cfg.midline_bps == 5.0 && cfg.upper_bps == 4.0 && cfg.lower_bps == 3.0);
@@ -193,7 +211,7 @@ fn test_unknown_key_rejected() {
     let e = expect_error(&format!("{MINIMAL}\nthresholdz:\n  x: 1\n"), "unknown config key 'thresholdz'", "ABC", "lighter-rh");
     assert_eq!(
         e,
-        "unknown config key 'thresholdz' (valid: entropy, execution, hedge, inventory, logging, recorder, risk, single_leg, sizing, thresholds)"
+        "unknown config key 'thresholdz' (valid: entropy, execution, hedge, inventory, lead_lag, logging, recorder, risk, single_leg, sizing, thresholds)"
     );
     let e = expect_error(&format!("{MINIMAL}\nsizing:\n  take_fractionn: 0.5\n"), "sizing.take_fractionn", "ABC", "lighter-rh");
     assert_eq!(
@@ -259,12 +277,50 @@ fn test_rolling_band_config_validation() {
         assert_eq!(config_err(&format!("{base}{extra}")), msg);
     }
     let cfg = load_ok(&format!("{base}  band_k: 1.0\n  midline_window_h: 12\n"));
-    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_max_bps), (Some(1.0), 24.0, 40.0));
+    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_min_bps, cfg.band_max_bps), (Some(1.0), 24.0, None, 40.0));
     // band_k absent: band_window_h / band_max_bps are read but inert
     let cfg = load_ok(&format!("{base}  band_window_h: 6\n  band_max_bps: 0.5\n"));
-    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_max_bps), (None, 6.0, 0.5));
+    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_min_bps, cfg.band_max_bps), (None, 6.0, None, 0.5));
     let cfg = load_ok(MINIMAL);
-    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_max_bps), (None, 24.0, 40.0));
+    assert_eq!((cfg.band_k, cfg.band_window_h, cfg.band_min_bps, cfg.band_max_bps), (None, 24.0, None, 40.0));
+}
+
+#[test]
+fn test_rolling_band_min_bps_config_validation() {
+    // band_min_bps without band_k is rejected (not silently ignored)
+    assert_eq!(
+        config_err("thresholds:\n  midline_bps: 0\n  upper_bps: 20\n  lower_bps: 20\n  band_min_bps: 6\n"),
+        "'thresholds.band_min_bps' requires thresholds.band_k / band_min_bps 需要启用 band_k"
+    );
+    let base = "thresholds:\n  midline_bps: 0\n  upper_bps: 20\n  lower_bps: 20\n  midline_window_h: 12\n  band_k: 1.5\n";
+    for (extra, msg) in [
+        ("  band_min_bps: 0\n", "'thresholds.band_min_bps' must be > 0 / 必须大于 0"),
+        ("  band_min_bps: -2\n", "'thresholds.band_min_bps' must be > 0 / 必须大于 0"),
+        (
+            "  band_min_bps: 15\n  band_max_bps: 10\n",
+            "'thresholds.band_max_bps' (10) is below band_min_bps (15) / band_max_bps 不能小于 band_min_bps",
+        ),
+    ] {
+        assert_eq!(config_err(&format!("{base}{extra}")), msg);
+    }
+    // band_min_bps < configured upper/lower is valid (allows narrowing)
+    let cfg = load_ok(&format!("{base}  band_min_bps: 6\n  band_max_bps: 30\n"));
+    assert_eq!((cfg.band_min_bps, cfg.band_max_bps), (Some(6.0), 30.0));
+    // band_min_bps == band_max_bps is valid; cold-start upper/lower > band_max_bps is allowed when band_min_bps is set
+    let cfg = load_ok(&format!("{base}  band_min_bps: 6\n  band_max_bps: 15\n"));
+    assert_eq!((cfg.band_min_bps, cfg.band_max_bps), (Some(6.0), 15.0));
+    let cfg = load_ok(&format!("{base}  band_min_bps: 10\n  band_max_bps: 10\n"));
+    assert_eq!((cfg.band_min_bps, cfg.band_max_bps), (Some(10.0), 10.0));
+}
+
+#[test]
+fn test_entropy_ws_url_config_and_validation() {
+    let cfg = load_ok(MINIMAL);
+    assert_eq!(cfg.hl_ws_url, "wss://api.hyperliquid.xyz/ws");
+    let cfg = load_ok(&format!("{MINIMAL}\nentropy:\n  ws_url: ws://127.0.0.1:8787\n"));
+    assert_eq!(cfg.hl_ws_url, "ws://127.0.0.1:8787");
+    let e = config_err(&format!("{MINIMAL}\nentropy:\n  ws_url: https://api.hyperliquid.xyz/ws\n"));
+    assert_eq!(e, "'entropy.ws_url' must start with ws:// or wss://, got 'https://api.hyperliquid.xyz/ws'");
 }
 
 /// config.py:497-498: take_profit_margin_bps defaults to 1.0 and must be >= 0, checked only with take_profit_bps.
@@ -398,7 +454,7 @@ fn validator_messages() {
     assert_eq!(m("sizing: {take_fraction: null}\n"), "'sizing.take_fraction' must be a number, got None");
     assert_eq!(m("sizing: {take_fraction: '0.5'}\n"), "'sizing.take_fraction' must be a number, got '0.5'");
     assert_eq!(m("sizing: {take_fraction: yes}\n"), "'sizing.take_fraction' must be a number, got True");
-    assert_eq!(m("thresholds2: 1\n"), "unknown config key 'thresholds2' (valid: entropy, execution, hedge, inventory, logging, recorder, risk, single_leg, sizing, thresholds)");
+    assert_eq!(m("thresholds2: 1\n"), "unknown config key 'thresholds2' (valid: entropy, execution, hedge, inventory, lead_lag, logging, recorder, risk, single_leg, sizing, thresholds)");
     assert_eq!(m("execution: {use_bbo: 'yes'}\n"), "'execution.use_bbo' must be true/false, got 'yes'");
     assert_eq!(m("logging: {level: [1, 2]}\n"), "'logging.level' must be a string, got [1, 2]");
     assert_eq!(m("logging: {level: {a: 1}}\n"), "'logging.level' must be a string, got {'a': 1}");
@@ -980,4 +1036,36 @@ fn sizing_engine_helpers() {
 fn lighter_symbol_alias_maps_listed_names_only() {
     assert_eq!(config::lighter_symbol_alias("ABCX"), "ABCXUSD");
     assert_eq!(config::lighter_symbol_alias("TKN"), "TKN");
+}
+
+#[test]
+fn test_entropy_fee_guard_config_and_validation() {
+    use config::FeeGuardMode;
+    let cfg = load(MINIMAL, "NVDA", "lighter").expect("default loads");
+    assert_eq!(cfg.fee_guard, FeeGuardMode::Auto);
+    assert!(FeeGuardMode::Auto.should_block("xyz"));
+    assert!(!FeeGuardMode::Auto.should_block("io"));
+    assert!(FeeGuardMode::Block.should_block("xyz"));
+    assert!(FeeGuardMode::Block.should_block("io"));
+    assert!(!FeeGuardMode::Warn.should_block("xyz"));
+    assert!(!FeeGuardMode::Off.should_block("xyz"));
+
+    for (raw, want) in [
+        ("auto", FeeGuardMode::Auto),
+        ("block", FeeGuardMode::Block),
+        ("warn", FeeGuardMode::Warn),
+        ("off", FeeGuardMode::Off),
+        ("\"off\"", FeeGuardMode::Off),
+    ] {
+        let yaml = format!("{MINIMAL}\nentropy: {{dex: xyz, fee_guard: {raw}}}\n");
+        let c = load(&yaml, "NVDA", "lighter").expect(raw);
+        assert_eq!(c.fee_guard, want);
+    }
+
+    let bad = format!("{MINIMAL}\nentropy: {{dex: xyz, fee_guard: strict}}\n");
+    let err = load(&bad, "NVDA", "lighter").unwrap_err();
+    assert!(
+        err.to_string().contains("entropy.fee_guard"),
+        "expected entropy.fee_guard ConfigError, got: {err}"
+    );
 }

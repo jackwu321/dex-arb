@@ -1,14 +1,16 @@
 # One engine per symbol: systemctl enable --now entropy-lighter@TKN
+# Orders after hl-hub.service so 20+ engines share <=2 upstream HL WS sockets.
 [Unit]
 Description=Entropy<->Lighter arbitrage engine (%i)
-After=network-online.target
+After=network-online.target hl-hub.service
 Wants=network-online.target
+Requires=hl-hub.service
 
 [Service]
 User=bot
 WorkingDirectory=/opt/bot
 EnvironmentFile=/opt/bot/.env
-ExecStart=/opt/bot/bin/entropy-arb-rs --live --i-understand-real-money --symbol %i --hedge lighter --config config-%i.yaml --signer-dir /opt/bot/signers
+ExecStart=/opt/bot/bin/entropy-arb-rs --live --i-understand-real-money --symbol %i --hedge lighter --config config-%i.yaml --hl-ws-url ws://127.0.0.1:8787 --signer-dir /opt/bot/signers
 StandardError=append:/opt/bot/logs/console-%i.log
 Restart=on-failure
 RestartSec=10

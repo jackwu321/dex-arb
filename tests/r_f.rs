@@ -212,6 +212,7 @@ fn venue_conf(key: &str, kind: ConfVenueKind, label: &str, fee: f64, opm: i64) -
         label: label.to_string(),
         symbol: "ABC".to_string(),
         fee_bps: fee,
+        maker_fee_bps: 0.0,
         cap_usd: 1000.0,
         orders_per_min: opm,
         hl_dex: "io".to_string(),
@@ -244,6 +245,7 @@ fn make_cfg(midline: f64, upper: f64, lower: f64, quiet: f64, dir: &std::path::P
         close_bps: None,
         band_k: None,
         band_window_h: 24.0,
+        band_min_bps: None,
         band_max_bps: 40.0,
         take_fraction: 0.5,
         max_order_notional: 500.0,
@@ -303,6 +305,7 @@ fn make_cfg(midline: f64, upper: f64, lower: f64, quiet: f64, dir: &std::path::P
         log_file: dir.join("engine.log").display().to_string(),
         risk: RiskConf::default(),
         single_leg: SingleLegConf::default(),
+        lead_lag: Default::default(),
         no_loss_exit: false,
         exit_min_edge_bps: 0.5,
         take_profit_bps: 0.0,
@@ -317,6 +320,7 @@ fn make_cfg(midline: f64, upper: f64, lower: f64, quiet: f64, dir: &std::path::P
         edge_scale_min_frac: 0.3,
         hl_api_url: "https://api.hyperliquid.xyz".to_string(),
         hl_ws_url: "wss://api.hyperliquid.xyz/ws".to_string(),
+        fee_guard: entropy_arb_rs::config::FeeGuardMode::Auto,
     }
 }
 

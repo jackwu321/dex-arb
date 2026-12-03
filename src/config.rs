@@ -34,11 +34,26 @@ pub struct LighterProfile {
 /// `LIGHTER_PROFILES[hedge_venue]` (config.py:52-55): `lighter` -> mainnet/304, `lighter-rh` -> robinhood/466324.
 pub fn lighter_profile(hedge_venue: &str) -> Option<LighterProfile> {
     let (name, api, ws, chain) = match hedge_venue {
-        "lighter" => ("mainnet", "https://mainnet.zklighter.elliot.ai", "wss://mainnet.zklighter.elliot.ai/stream", 304),
-        "lighter-rh" => ("robinhood", "https://api.rh.lighter.xyz", "wss://api.rh.lighter.xyz/stream", 466324),
+        "lighter" => (
+            "mainnet",
+            "https://mainnet.zklighter.elliot.ai",
+            "wss://mainnet.zklighter.elliot.ai/stream",
+            304,
+        ),
+        "lighter-rh" => (
+            "robinhood",
+            "https://api.rh.lighter.xyz",
+            "wss://api.rh.lighter.xyz/stream",
+            466324,
+        ),
         _ => return None,
     };
-    Some(LighterProfile { name: name.to_string(), api_url: api.to_string(), ws_url: ws.to_string(), chain_id: chain })
+    Some(LighterProfile {
+        name: name.to_string(),
+        api_url: api.to_string(),
+        ws_url: ws.to_string(),
+        chain_id: chain,
+    })
 }
 
 /// Entropy symbol -> Lighter market symbol, for markets whose names differ between the two venues
@@ -68,7 +83,10 @@ impl LighterCreds {
     pub fn complete(&self) -> bool {
         self.account_index.is_some()
             && self.api_key_index.is_some()
-            && self.api_private_key.as_deref().is_some_and(|k| !k.is_empty())
+            && self
+                .api_private_key
+                .as_deref()
+                .is_some_and(|k| !k.is_empty())
     }
 }
 
@@ -92,13 +110,18 @@ pub struct HlCreds {
 impl HlCreds {
     pub fn complete(&self) -> bool {
         self.private_key.as_deref().is_some_and(|k| !k.is_empty())
-            && self.account_address.as_deref().is_some_and(|a| !a.is_empty())
+            && self
+                .account_address
+                .as_deref()
+                .is_some_and(|a| !a.is_empty())
     }
 }
 
 impl std::fmt::Debug for HlCreds {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("HlCreds").field("account_address", &self.account_address).finish_non_exhaustive()
+        f.debug_struct("HlCreds")
+            .field("account_address", &self.account_address)
+            .finish_non_exhaustive()
     }
 }
 
@@ -119,7 +142,10 @@ pub struct VenueConf {
     /// log name: ENTROPY / LIGHTER / RH / XYZ / VAR
     pub label: String,
     pub symbol: String,
+    /// taker fee (bps) — `taker_fee_bps` in YAML
     pub fee_bps: f64,
+    /// maker fee (bps) — `maker_fee_bps` in YAML (v1 lead-lag books taker only, reserved)
+    pub maker_fee_bps: f64,
     pub cap_usd: f64,
     pub orders_per_min: i64,
     pub hl_dex: String,
@@ -201,6 +227,234 @@ impl Default for SingleLegConf {
     }
 }
 
+/// Lead-lag directional arbitrage configuration (`lead_lag:` top-level section).
+/// Defaults are the conservative values documented in `docs/lead-lag-plan.md` §5.3; the whole feature
+/// is OFF unless `enabled: true`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeadLagConf {
+    pub enabled: bool,
+    /// "entropy" | "hedge" | "auto"
+    pub leader_mode: String,
+    /// "mid" | "micro"
+    pub price_source: String,
+    // estimator
+    pub stats_window_sec: f64,
+    pub basis_window_sec: f64,
+    pub grid_ms: i64,
+    pub max_lag_sec: f64,
+    pub stats_refresh_sec: f64,
+    pub min_grid_samples: i64,
+    pub min_basis_samples: i64,
+    pub require_empirical_edge: bool,
+    pub min_llr: f64,
+    pub min_lead_corr: f64,
+    pub min_impulse_samples: i64,
+    pub min_follow_beta: f64,
+    pub min_hit_rate: f64,
+    pub prior_beta: f64,
+    pub beta_cap: f64,
+    pub empirical_horizon_sec: f64,
+    pub empirical_max_events: i64,
+    // entry signal / costs
+    pub impulse_window_sec: f64,
+    pub min_impulse_bps: f64,
+    pub min_impulse_zscore: f64,
+    pub vol_floor_bps: f64,
+    pub signal_persist_sec: f64,
+    pub max_leader_retrace_frac: f64,
+    pub min_disloc_bps: f64,
+    pub max_follower_caught_frac: f64,
+    pub min_net_edge_bps: f64,
+    pub latency_slip_buffer_bps: f64,
+    /// Expected order-to-fill latency (ms) when Entropy (HL/XYZ) is the follower (Tokyo default 150ms).
+    pub entropy_order_latency_ms: f64,
+    /// Expected order-to-fill latency (ms) when Hedge (Lighter) is the follower (Tokyo default 305ms).
+    pub hedge_order_latency_ms: f64,
+    /// Cold-start prior feed age (ms) for Entropy (HL/XYZ) until `min_feed_age_samples` arrive (Tokyo default 225ms).
+    pub entropy_feed_age_prior_ms: f64,
+    /// Cold-start prior feed age (ms) for Hedge (Lighter) until `min_feed_age_samples` arrive (Tokyo default 5ms).
+    pub hedge_feed_age_prior_ms: f64,
+    /// Minimum exchange-stamped feed-age samples before switching from prior to measured p50 (default 50).
+    pub min_feed_age_samples: i64,
+    /// Max exchange-time age (ms) of the leader's latest sample (0 = off; Tokyo default 1500ms).
+    pub max_leader_ex_age_ms: f64,
+    /// Max exchange-time age (ms) of the follower's latest sample (0 = off; Tokyo default 1500ms).
+    pub max_follower_ex_age_ms: f64,
+    pub entry_slippage_bps: f64,
+    pub max_follower_spread_bps: f64,
+    pub max_leader_spread_bps: f64,
+    pub max_volatility_bps: f64,
+    // sizing / exits
+    pub max_position_usd: f64,
+    pub max_order_notional_usd: f64,
+    pub min_hold_sec: f64,
+    pub max_hold_sec: f64,
+    pub adaptive_timeout_mult: f64,
+    pub take_fraction: f64,
+    pub take_profit_bps: f64,
+    pub tp_capture_frac: f64,
+    pub min_tp_bps: f64,
+    pub converge_exit_bps: f64,
+    pub trailing_activate_bps: f64,
+    pub trailing_drawdown_bps: f64,
+    pub leader_reversal_stop_bps: f64,
+    pub leader_retrace_stop_bps: f64,
+    pub disloc_vanish_bps: f64,
+    pub adverse_stop_bps: f64,
+    pub exit_slippage_bps: f64,
+    pub stop_slippage_bps: f64,
+    pub max_exit_slippage_bps: f64,
+    pub exit_retry_sec: f64,
+    pub max_exit_retries: i64,
+    pub leader_stale_exit_sec: f64,
+    // risk / cooldowns
+    pub post_trade_cooldown_sec: f64,
+    pub post_loss_cooldown_sec: f64,
+    pub max_consecutive_losses: i64,
+    pub loss_cooldown_sec: f64,
+    pub daily_loss_stop_usd: f64,
+    pub flatten_on_shutdown: bool,
+}
+
+impl Default for LeadLagConf {
+    fn default() -> Self {
+        LeadLagConf {
+            enabled: false,
+            leader_mode: "auto".to_string(),
+            price_source: "mid".to_string(),
+            stats_window_sec: 300.0,
+            basis_window_sec: 600.0,
+            grid_ms: 250,
+            max_lag_sec: 3.0,
+            stats_refresh_sec: 5.0,
+            min_grid_samples: 120,
+            min_basis_samples: 30,
+            require_empirical_edge: true,
+            min_llr: 1.3,
+            min_lead_corr: 0.15,
+            min_impulse_samples: 10,
+            min_follow_beta: 0.35,
+            min_hit_rate: 0.5,
+            prior_beta: 0.65,
+            beta_cap: 0.85,
+            empirical_horizon_sec: 5.0,
+            empirical_max_events: 100,
+            impulse_window_sec: 1.0,
+            min_impulse_bps: 5.0,
+            min_impulse_zscore: 1.5,
+            vol_floor_bps: 1.0,
+            signal_persist_sec: 0.1,
+            max_leader_retrace_frac: 0.3,
+            min_disloc_bps: 4.0,
+            max_follower_caught_frac: 0.4,
+            min_net_edge_bps: 2.0,
+            latency_slip_buffer_bps: 1.0,
+            entropy_order_latency_ms: 150.0,
+            hedge_order_latency_ms: 305.0,
+            entropy_feed_age_prior_ms: 225.0,
+            hedge_feed_age_prior_ms: 5.0,
+            min_feed_age_samples: 50,
+            max_leader_ex_age_ms: 1500.0,
+            max_follower_ex_age_ms: 1500.0,
+            entry_slippage_bps: 2.0,
+            max_follower_spread_bps: 15.0,
+            max_leader_spread_bps: 15.0,
+            max_volatility_bps: 40.0,
+            max_position_usd: 200.0,
+            max_order_notional_usd: 100.0,
+            min_hold_sec: 0.25,
+            max_hold_sec: 10.0,
+            adaptive_timeout_mult: 0.0,
+            take_fraction: 0.5,
+            take_profit_bps: 12.0,
+            tp_capture_frac: 0.75,
+            min_tp_bps: 1.5,
+            converge_exit_bps: 1.0,
+            trailing_activate_bps: 4.0,
+            trailing_drawdown_bps: 2.0,
+            leader_reversal_stop_bps: 3.0,
+            leader_retrace_stop_bps: 5.0,
+            disloc_vanish_bps: 0.5,
+            adverse_stop_bps: 8.0,
+            exit_slippage_bps: 4.0,
+            stop_slippage_bps: 15.0,
+            max_exit_slippage_bps: 50.0,
+            exit_retry_sec: 0.3,
+            max_exit_retries: 5,
+            leader_stale_exit_sec: 2.0,
+            post_trade_cooldown_sec: 2.0,
+            post_loss_cooldown_sec: 10.0,
+            max_consecutive_losses: 4,
+            loss_cooldown_sec: 300.0,
+            daily_loss_stop_usd: 50.0,
+            flatten_on_shutdown: true,
+        }
+    }
+}
+
+impl LeadLagConf {
+    /// Configured order-to-fill latency (seconds) when `follower` receives our order.
+    pub fn order_latency_sec(&self, follower: crate::venue::VenueId) -> f64 {
+        let ms = match follower {
+            crate::venue::VenueId::Entropy => self.entropy_order_latency_ms,
+            crate::venue::VenueId::Hedge => self.hedge_order_latency_ms,
+        };
+        ms.max(0.0) / 1000.0
+    }
+
+    /// Cold-start prior feed age (ms) used for `follower` until `min_feed_age_samples`
+    /// exchange-stamped observations have been collected.
+    pub fn feed_age_prior_ms(&self, follower: crate::venue::VenueId) -> f64 {
+        let ms = match follower {
+            crate::venue::VenueId::Entropy => self.entropy_feed_age_prior_ms,
+            crate::venue::VenueId::Hedge => self.hedge_feed_age_prior_ms,
+        };
+        ms.max(0.0)
+    }
+}
+
+/// Startup live fee check mode (`entropy.fee_guard`, default `auto`):
+/// * `Auto` — block new opens when `configured < live` on `dex: xyz`; warn-only on other dexes (e.g. `io` rebates).
+/// * `Block` — always block new opens when `configured < live` on any dex.
+/// * `Warn` — check and log warning if `configured < live`, never block opens.
+/// * `Off` — skip the startup live fee check entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeeGuardMode {
+    #[default]
+    Auto,
+    Block,
+    Warn,
+    Off,
+}
+
+impl FeeGuardMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "block" => Some(Self::Block),
+            "warn" => Some(Self::Warn),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Block => "block",
+            Self::Warn => "warn",
+            Self::Off => "off",
+        }
+    }
+    /// Whether a fee mismatch (`configured < live`) blocks new opens for `hl_dex`.
+    pub fn should_block(self, hl_dex: &str) -> bool {
+        match self {
+            Self::Auto => hl_dex == "xyz",
+            Self::Block => true,
+            Self::Warn | Self::Off => false,
+        }
+    }
+}
+
 /// config.py:147-258. Field names = Python names. `midline_bps` (and the dual-track fields) are MUTATED
 /// at runtime by the midline code (engine.py:2106-2145), which is why the engine keeps `Config` in a
 /// `RefCell`. Defaults applied by `load_config` are in config.md §2.5.
@@ -222,9 +476,11 @@ pub struct Config {
     pub midline_buy_bps: f64,
     pub close_bps: Option<f64>,
     /// Rolling band (config.py:164-167): upper = lower = band_k x median |premium - midline| over
-    /// `band_window_h`, clamped to [configured band, `band_max_bps`]. None = fixed band.
+    /// `band_window_h`, clamped to [`band_min_bps` (or configured band if None), `band_max_bps`].
+    /// None = fixed band.
     pub band_k: Option<f64>,
     pub band_window_h: f64,
+    pub band_min_bps: Option<f64>,
     pub band_max_bps: f64,
     // sizing
     pub take_fraction: f64,
@@ -301,6 +557,7 @@ pub struct Config {
     pub log_file: String,
     pub risk: RiskConf,
     pub single_leg: SingleLegConf,
+    pub lead_lag: LeadLagConf,
     pub no_loss_exit: bool,
     pub exit_min_edge_bps: f64,
     pub take_profit_bps: f64,
@@ -317,6 +574,7 @@ pub struct Config {
     pub edge_scale_min_frac: f64,
     pub hl_api_url: String,
     pub hl_ws_url: String,
+    pub fee_guard: FeeGuardMode,
 }
 
 impl Config {
@@ -383,12 +641,14 @@ pub enum YamlNode {
     Map(Vec<(YamlNode, YamlNode)>),
 }
 
-
 impl YamlNode {
     /// `dict.get(key)` for a string key on a Map (None for non-maps / missing).
     pub fn get(&self, key: &str) -> Option<&YamlNode> {
         match self {
-            YamlNode::Map(pairs) => pairs.iter().find(|(k, _)| matches!(k, YamlNode::Str(s) if s == key)).map(|(_, v)| v),
+            YamlNode::Map(pairs) => pairs
+                .iter()
+                .find(|(k, _)| matches!(k, YamlNode::Str(s) if s == key))
+                .map(|(_, v)| v),
             _ => None,
         }
     }
@@ -412,7 +672,10 @@ impl YamlNode {
                 format!("[{}]", parts.join(", "))
             }
             YamlNode::Map(pairs) => {
-                let parts: Vec<String> = pairs.iter().map(|(k, v)| format!("{}: {}", k.py_repr(), v.py_repr())).collect();
+                let parts: Vec<String> = pairs
+                    .iter()
+                    .map(|(k, v)| format!("{}: {}", k.py_repr(), v.py_repr()))
+                    .collect();
                 format!("{{{}}}", parts.join(", "))
             }
         }
@@ -459,8 +722,12 @@ impl YamlNode {
             YamlNode::Int(i) => Ok(*i as f64),
             YamlNode::Float(f) => Ok(*f),
             YamlNode::Bool(b) => Ok(if *b { 1.0 } else { 0.0 }),
-            YamlNode::Str(s) => crate::pyfmt::py_float_parse(s)
-                .ok_or_else(|| format!("ValueError: could not convert string to float: {}", crate::pyfmt::repr_str(s))),
+            YamlNode::Str(s) => crate::pyfmt::py_float_parse(s).ok_or_else(|| {
+                format!(
+                    "ValueError: could not convert string to float: {}",
+                    crate::pyfmt::repr_str(s)
+                )
+            }),
             other => Err(format!(
                 "TypeError: float() argument must be a string or a real number, not '{}'",
                 other.py_type_name()
@@ -571,8 +838,24 @@ mod resolve {
     pub fn is_bool(s: &str) -> bool {
         matches!(
             s,
-            "yes" | "Yes" | "YES" | "no" | "No" | "NO" | "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
-                | "on" | "On" | "ON" | "off" | "Off" | "OFF"
+            "yes"
+                | "Yes"
+                | "YES"
+                | "no"
+                | "No"
+                | "NO"
+                | "true"
+                | "True"
+                | "TRUE"
+                | "false"
+                | "False"
+                | "FALSE"
+                | "on"
+                | "On"
+                | "ON"
+                | "off"
+                | "Off"
+                | "OFF"
         )
     }
     pub fn is_float(s: &str) -> bool {
@@ -634,7 +917,9 @@ fn construct_int(raw: &str) -> Result<YamlNode, YamlError> {
         let mut base: i128 = 1;
         for part in v.split(':').rev() {
             let d = parse_radix(part, 10)?;
-            total = total.checked_add(d.checked_mul(base).ok_or_else(bad)?).ok_or_else(bad)?;
+            total = total
+                .checked_add(d.checked_mul(base).ok_or_else(bad)?)
+                .ok_or_else(bad)?;
             base = base.checked_mul(60).ok_or_else(bad)?;
         }
         total
@@ -652,8 +937,16 @@ fn construct_int(raw: &str) -> Result<YamlNode, YamlError> {
 
 /// `SafeConstructor.construct_yaml_float`.
 fn construct_float(raw: &str) -> Result<YamlNode, YamlError> {
-    let bad = || YamlError(format!("ValueError: could not convert string to float: {raw:?}"));
-    let mut v: String = raw.chars().filter(|c| *c != '_').collect::<String>().to_lowercase();
+    let bad = || {
+        YamlError(format!(
+            "ValueError: could not convert string to float: {raw:?}"
+        ))
+    };
+    let mut v: String = raw
+        .chars()
+        .filter(|c| *c != '_')
+        .collect::<String>()
+        .to_lowercase();
     let mut sign = 1.0_f64;
     if v.starts_with('-') {
         sign = -1.0;
@@ -695,7 +988,9 @@ fn tag_full(tag: &yaml_rust2::parser::Tag) -> String {
 }
 
 fn no_constructor(tag: &str) -> YamlError {
-    YamlError(format!("could not determine a constructor for the tag '{tag}'"))
+    YamlError(format!(
+        "could not determine a constructor for the tag '{tag}'"
+    ))
 }
 
 /// Resolve + construct one scalar like PyYAML `safe_load`.
@@ -758,7 +1053,11 @@ struct Builder {
 
 impl Builder {
     fn next(&mut self) -> Result<YamlEvent, YamlError> {
-        let ev = self.events.get(self.pos).cloned().ok_or_else(|| YamlError("unexpected end of events".into()))?;
+        let ev = self
+            .events
+            .get(self.pos)
+            .cloned()
+            .ok_or_else(|| YamlError("unexpected end of events".into()))?;
         self.pos += 1;
         Ok(ev)
     }
@@ -820,7 +1119,12 @@ impl Builder {
                     }
                     // key position: plain `<<` = merge key, plain `=` = the str "=" (flatten_mapping)
                     let special = match self.peek() {
-                        Some(Event::Scalar(v, yaml_rust2::scanner::TScalarStyle::Plain, _, None)) => {
+                        Some(Event::Scalar(
+                            v,
+                            yaml_rust2::scanner::TScalarStyle::Plain,
+                            _,
+                            None,
+                        )) => {
                             if v == "<<" {
                                 Some(true)
                             } else if v == "=" {
@@ -870,7 +1174,9 @@ impl Builder {
                         None => {
                             let key = self.node()?;
                             if key.is_unhashable() {
-                                return Err(YamlError("while constructing a mapping: found unhashable key".into()));
+                                return Err(YamlError(
+                                    "while constructing a mapping: found unhashable key".into(),
+                                ));
                             }
                             let val = self.node()?;
                             explicit.push((key, val));
@@ -901,16 +1207,30 @@ pub fn parse_yaml_py(text: &str) -> Result<YamlNode, YamlError> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut sink = EventSink { events: Vec::new() };
     let mut parser = Parser::new_from_str(text);
-    parser.load(&mut sink, true).map_err(|e| YamlError(e.to_string()))?;
-    let docs = sink.events.iter().filter(|e| matches!(e, Event::DocumentStart)).count();
+    parser
+        .load(&mut sink, true)
+        .map_err(|e| YamlError(e.to_string()))?;
+    let docs = sink
+        .events
+        .iter()
+        .filter(|e| matches!(e, Event::DocumentStart))
+        .count();
     if docs > 1 {
         // PyYAML ComposerError
         return Err(YamlError("expected a single document in the stream".into()));
     }
-    let Some(start) = sink.events.iter().position(|e| matches!(e, Event::DocumentStart)) else {
+    let Some(start) = sink
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::DocumentStart))
+    else {
         return Ok(YamlNode::Null);
     };
-    let mut b = Builder { events: sink.events, pos: start + 1, anchors: std::collections::HashMap::new() };
+    let mut b = Builder {
+        events: sink.events,
+        pos: start + 1,
+        anchors: std::collections::HashMap::new(),
+    };
     b.node()
 }
 
@@ -918,7 +1238,8 @@ pub fn parse_yaml_py(text: &str) -> Result<YamlNode, YamlError> {
 /// (invalid UTF-8 = `InvalidData`, Python's UnicodeDecodeError).
 pub fn read_yaml_file(path: &Path) -> Result<Result<YamlNode, YamlError>, std::io::Error> {
     let bytes = std::fs::read(path)?;
-    let text = String::from_utf8(bytes).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(parse_yaml_py(&text))
 }
 
@@ -969,6 +1290,7 @@ static SCHEMA: &[(&str, &[(&str, SchemaType)])] = &[
             ("close_bps", F),
             ("band_k", F),
             ("band_window_h", F),
+            ("band_min_bps", F),
             ("band_max_bps", F),
             ("no_loss_exit", B),
             ("exit_min_edge_bps", F),
@@ -976,11 +1298,23 @@ static SCHEMA: &[(&str, &[(&str, SchemaType)])] = &[
             ("take_profit_margin_bps", F),
         ],
     ),
-    ("entropy", &[("dex", S), ("taker_fee_bps", F), ("max_position_usd", F), ("max_orders_per_min", I)]),
+    (
+        "entropy",
+        &[
+            ("dex", S),
+            ("ws_url", S),
+            ("fee_guard", S),
+            ("taker_fee_bps", F),
+            ("maker_fee_bps", F),
+            ("max_position_usd", F),
+            ("max_orders_per_min", I),
+        ],
+    ),
     (
         "hedge",
         &[
             ("taker_fee_bps", F),
+            ("maker_fee_bps", F),
             ("max_position_usd", F),
             ("max_orders_per_min", I),
             ("var_ws_port", I),
@@ -1056,7 +1390,16 @@ static SCHEMA: &[(&str, &[(&str, SchemaType)])] = &[
         ],
     ),
     ("recorder", &[("enabled", B), ("csv", S)]),
-    ("logging", &[("level", S), ("status_interval_sec", F), ("trades_csv", S), ("dashboard", B), ("file", S)]),
+    (
+        "logging",
+        &[
+            ("level", S),
+            ("status_interval_sec", F),
+            ("trades_csv", S),
+            ("dashboard", B),
+            ("file", S),
+        ],
+    ),
     (
         "single_leg",
         &[
@@ -1067,6 +1410,80 @@ static SCHEMA: &[(&str, &[(&str, SchemaType)])] = &[
             ("time_stop_sec", F),
             ("max_inventory_usd", F),
             ("clip_usd", F),
+        ],
+    ),
+    (
+        "lead_lag",
+        &[
+            ("enabled", B),
+            ("leader_mode", S),
+            ("price_source", S),
+            ("stats_window_sec", F),
+            ("basis_window_sec", F),
+            ("grid_ms", I),
+            ("max_lag_sec", F),
+            ("stats_refresh_sec", F),
+            ("min_grid_samples", I),
+            ("min_basis_samples", I),
+            ("require_empirical_edge", B),
+            ("min_llr", F),
+            ("min_lead_corr", F),
+            ("min_impulse_samples", I),
+            ("min_follow_beta", F),
+            ("min_hit_rate", F),
+            ("prior_beta", F),
+            ("beta_cap", F),
+            ("empirical_horizon_sec", F),
+            ("empirical_max_events", I),
+            ("impulse_window_sec", F),
+            ("min_impulse_bps", F),
+            ("min_impulse_zscore", F),
+            ("vol_floor_bps", F),
+            ("signal_persist_sec", F),
+            ("max_leader_retrace_frac", F),
+            ("min_disloc_bps", F),
+            ("max_follower_caught_frac", F),
+            ("min_net_edge_bps", F),
+            ("latency_slip_buffer_bps", F),
+            ("entropy_order_latency_ms", F),
+            ("hedge_order_latency_ms", F),
+            ("entropy_feed_age_prior_ms", F),
+            ("hedge_feed_age_prior_ms", F),
+            ("min_feed_age_samples", I),
+            ("max_leader_ex_age_ms", F),
+            ("max_follower_ex_age_ms", F),
+            ("entry_slippage_bps", F),
+            ("max_follower_spread_bps", F),
+            ("max_leader_spread_bps", F),
+            ("max_volatility_bps", F),
+            ("max_position_usd", F),
+            ("max_order_notional_usd", F),
+            ("min_hold_sec", F),
+            ("max_hold_sec", F),
+            ("adaptive_timeout_mult", F),
+            ("take_fraction", F),
+            ("take_profit_bps", F),
+            ("tp_capture_frac", F),
+            ("min_tp_bps", F),
+            ("converge_exit_bps", F),
+            ("trailing_activate_bps", F),
+            ("trailing_drawdown_bps", F),
+            ("leader_reversal_stop_bps", F),
+            ("leader_retrace_stop_bps", F),
+            ("disloc_vanish_bps", F),
+            ("adverse_stop_bps", F),
+            ("exit_slippage_bps", F),
+            ("stop_slippage_bps", F),
+            ("max_exit_slippage_bps", F),
+            ("exit_retry_sec", F),
+            ("max_exit_retries", I),
+            ("leader_stale_exit_sec", F),
+            ("post_trade_cooldown_sec", F),
+            ("post_loss_cooldown_sec", F),
+            ("max_consecutive_losses", I),
+            ("loss_cooldown_sec", F),
+            ("daily_loss_stop_usd", F),
+            ("flatten_on_shutdown", B),
         ],
     ),
     (
@@ -1138,7 +1555,11 @@ pub fn validate(root: &YamlNode) -> Result<(), ConfigError> {
                 SchemaType::Float => matches!(v2, YamlNode::Int(_) | YamlNode::Float(_)),
                 SchemaType::Int => matches!(v2, YamlNode::Int(_)),
                 SchemaType::Bool => matches!(v2, YamlNode::Bool(_)),
-                SchemaType::Str => matches!(v2, YamlNode::Str(_)),
+                // YAML 1.1 parses unquoted `off` as `Bool(false)`; accept it for `entropy.fee_guard`.
+                SchemaType::Str => {
+                    matches!(v2, YamlNode::Str(_))
+                        || (here2 == "entropy.fee_guard" && matches!(v2, YamlNode::Bool(false)))
+                }
             };
             if !ok {
                 let what = match want {
@@ -1147,7 +1568,10 @@ pub fn validate(root: &YamlNode) -> Result<(), ConfigError> {
                     SchemaType::Bool => "must be true/false",
                     SchemaType::Str => "must be a string",
                 };
-                return Err(ConfigError(format!("'{here2}' {what}, got {}", v2.py_repr())));
+                return Err(ConfigError(format!(
+                    "'{here2}' {what}, got {}",
+                    v2.py_repr()
+                )));
             }
         }
     }
@@ -1211,7 +1635,9 @@ fn load_dotenv_override(path: &Path) -> Result<(), LoadError> {
             Ok((k, v)) => std::env::set_var(k, v),
             Err(dotenvy::Error::LineParse(line, idx)) => {
                 // DEVIATION: python-dotenv's own warning text/line numbering differs slightly.
-                crate::logfmt::print_stderr(&format!("Python-dotenv could not parse statement starting at line {idx}: {line}"));
+                crate::logfmt::print_stderr(&format!(
+                    "Python-dotenv could not parse statement starting at line {idx}: {line}"
+                ));
             }
             Err(dotenvy::Error::Io(e)) => return Err(LoadError::Other(py_os_error_repr(&e))),
             Err(e) => return Err(LoadError::Other(e.to_string())),
@@ -1222,7 +1648,12 @@ fn load_dotenv_override(path: &Path) -> Result<(), LoadError> {
 
 /// `load_config(config_file, env_file, *, symbol, hedge_venue)` (config.py:435-602), exact error order
 /// (config.md §2.4 steps 1-16). `hard_cap_usd` stays 0.0 (set later by `limits::enforce`).
-pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venue: &str) -> Result<Config, LoadError> {
+pub fn load_config(
+    config_file: &Path,
+    env: &EnvSource,
+    symbol: &str,
+    hedge_venue: &str,
+) -> Result<Config, LoadError> {
     // 1. dotenv (LIVE only; SHADOW never opens .env)
     let live_env = match env {
         EnvSource::None => false,
@@ -1253,7 +1684,11 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
         Err(e) => return Err(LoadError::Other(py_os_error_repr(&e))),
     };
     let raw = parsed.map_err(|e| LoadError::Other(e.to_string()))?;
-    let raw = if raw.truthy() { raw } else { YamlNode::Map(Vec::new()) };
+    let raw = if raw.truthy() {
+        raw
+    } else {
+        YamlNode::Map(Vec::new())
+    };
 
     // 3. schema
     validate(&raw)?;
@@ -1261,10 +1696,20 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
     // 4-5. CLI markets
     let symbol = symbol.trim().to_string();
     if symbol.is_empty() {
-        return Err(ConfigError("--symbol is required, e.g. --symbol ABC / 必须用 --symbol 指定交易品种".into()).into());
+        return Err(ConfigError(
+            "--symbol is required, e.g. --symbol ABC / 必须用 --symbol 指定交易品种".into(),
+        )
+        .into());
     }
     if !HEDGE_VENUES.contains(&hedge_venue) {
-        let lst = format!("[{}]", HEDGE_VENUES.iter().map(|v| format!("'{v}'")).collect::<Vec<_>>().join(", "));
+        let lst = format!(
+            "[{}]",
+            HEDGE_VENUES
+                .iter()
+                .map(|v| format!("'{v}'"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
         return Err(ConfigError(format!(
             "--hedge must be one of {lst}, got {} / --hedge 必须是 {lst} 之一",
             crate::pyfmt::repr_str(hedge_venue)
@@ -1278,12 +1723,30 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
         Some(t) if t.truthy() => t,
         _ => &empty,
     };
-    for k in ["midline_bps", "upper_bps", "lower_bps"] {
-        if !thr.contains_key(k) {
-            return Err(ConfigError(format!(
-                "'thresholds.{k}' is required \u{2014} derive it from recorded minute data / 必须填写，请用采集的分钟数据计算后填入"
-            ))
-            .into());
+    let lead_lag_enabled = raw
+        .get("lead_lag")
+        .and_then(|s| s.get("enabled"))
+        .is_some_and(|n| n.truthy());
+    let single_leg_raw_enabled = raw
+        .get("single_leg")
+        .and_then(|s| s.get("enabled"))
+        .is_some_and(|n| n.truthy());
+    if lead_lag_enabled && single_leg_raw_enabled {
+        return Err(ConfigError(
+            "lead_lag.enabled and single_leg.enabled cannot both be true / 两种模式不能同时启用"
+                .into(),
+        )
+        .into());
+    }
+    // The lead-lag strategy does not use the midline band, so its thresholds may be omitted.
+    if !lead_lag_enabled {
+        for k in ["midline_bps", "upper_bps", "lower_bps"] {
+            if !thr.contains_key(k) {
+                return Err(ConfigError(format!(
+                    "'thresholds.{k}' is required \u{2014} derive it from recorded minute data / 必须填写，请用采集的分钟数据计算后填入"
+                ))
+                .into());
+            }
         }
     }
     let thr_f = |k: &str| -> Result<f64, LoadError> {
@@ -1299,18 +1762,28 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
         }
     };
     let thr_get_b = |k: &str, d: bool| -> bool { thr.get(k).map_or(d, |n| n.truthy()) };
-    let upper = thr_f("upper_bps")?;
-    let lower = thr_f("lower_bps")?;
+    let (upper, lower) = if lead_lag_enabled {
+        (thr_get_f("upper_bps", 30.0)?, thr_get_f("lower_bps", 30.0)?)
+    } else {
+        (thr_f("upper_bps")?, thr_f("lower_bps")?)
+    };
     let band_k = match thr.get("band_k") {
         Some(n) if *n != YamlNode::Null => Some(n.py_float().map_err(other)?),
         _ => None,
     };
     let band_window_h = thr_get_f("band_window_h", 24.0)?;
+    let band_min_bps = match thr.get("band_min_bps") {
+        Some(n) if *n != YamlNode::Null => Some(n.py_float().map_err(other)?),
+        _ => None,
+    };
     let band_max_bps = thr_get_f("band_max_bps", 40.0)?;
     if let Some(bk) = band_k {
         // config.py:472-485: a rolling band that can never move is a typo, not a setting
         if bk <= 0.0 || band_window_h <= 0.0 {
-            return Err(ConfigError("'thresholds.band_k' and 'band_window_h' must be > 0 / 必须大于 0".into()).into());
+            return Err(ConfigError(
+                "'thresholds.band_k' and 'band_window_h' must be > 0 / 必须大于 0".into(),
+            )
+            .into());
         }
         if thr_get_f("midline_window_h", 0.0)? <= 0.0 {
             return Err(ConfigError(
@@ -1321,16 +1794,36 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
         if thr_get_b("dual_track", false) {
             return Err(ConfigError("'thresholds.band_k' cannot be combined with dual_track / 滚动带宽不能与 dual_track 同用".into()).into());
         }
-        if band_max_bps < crate::sizing::py_max(upper, lower) {
+        if let Some(bmin) = band_min_bps {
+            if bmin <= 0.0 {
+                return Err(ConfigError(
+                    "'thresholds.band_min_bps' must be > 0 / 必须大于 0".into(),
+                )
+                .into());
+            }
+            if band_max_bps < bmin {
+                return Err(ConfigError(format!(
+                    "'thresholds.band_max_bps' ({}) is below band_min_bps ({}) / band_max_bps 不能小于 band_min_bps",
+                    crate::pyfmt::fmt_g(band_max_bps, 6),
+                    crate::pyfmt::fmt_g(bmin, 6),
+                ))
+                .into());
+            }
+        } else if band_max_bps < crate::sizing::py_max(upper, lower) {
             return Err(ConfigError(format!(
                 "'thresholds.band_max_bps' ({}) is below the configured band / band_max_bps 不能小于 upper_bps/lower_bps",
                 crate::pyfmt::fmt_g(band_max_bps, 6)
             ))
             .into());
         }
+    } else if band_min_bps.is_some() {
+        return Err(ConfigError(
+            "'thresholds.band_min_bps' requires thresholds.band_k / band_min_bps 需要启用 band_k".into(),
+        )
+        .into());
     }
     // PY-QUIRK: config.md §8.10 — NaN passes `upper <= 0` (comparison is False).
-    if upper <= 0.0 || lower <= 0.0 {
+    if !lead_lag_enabled && (upper <= 0.0 || lower <= 0.0) {
         return Err(ConfigError(
             "thresholds.upper_bps and lower_bps must be > 0 (the round trip nets upper+lower bps after fees)".into(),
         )
@@ -1338,7 +1831,11 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
     }
     // config.py:490-498: the margin is checked only when take_profit_bps is set
     let take_profit_margin_bps = thr_get_f("take_profit_margin_bps", 1.0)?;
-    if thr.get("take_profit_bps").is_some_and(|n| *n != YamlNode::Null) && take_profit_margin_bps < 0.0 {
+    if thr
+        .get("take_profit_bps")
+        .is_some_and(|n| *n != YamlNode::Null)
+        && take_profit_margin_bps < 0.0
+    {
         return Err(ConfigError("thresholds.take_profit_margin_bps must be >= 0".into()).into());
     }
 
@@ -1368,16 +1865,47 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
         .into());
     }
 
+    let hl_ws_url = get_s(&raw, "entropy", "ws_url", HL_WS_URL);
+    if !(hl_ws_url.starts_with("ws://") || hl_ws_url.starts_with("wss://")) {
+        return Err(ConfigError(format!(
+            "'entropy.ws_url' must start with ws:// or wss://, got {}",
+            crate::pyfmt::repr_str(&hl_ws_url)
+        ))
+        .into());
+    }
+    let fee_guard = match raw.get("entropy").and_then(|s| s.get("fee_guard")) {
+        None | Some(YamlNode::Null) => FeeGuardMode::Auto,
+        // YAML 1.1 resolves unquoted `off` to Bool(false)
+        Some(YamlNode::Bool(false)) => FeeGuardMode::Off,
+        Some(node) => {
+            let s = node.py_str();
+            FeeGuardMode::parse(&s).ok_or_else(|| {
+                ConfigError(format!(
+                    "'entropy.fee_guard' must be 'auto', 'block', 'warn', or 'off', got {}",
+                    crate::pyfmt::repr_str(&s)
+                ))
+            })?
+        }
+    };
+
     // 11. Entropy venue
-    let entropy_hl_creds = HlCreds { private_key: es("HL_PRIVATE_KEY"), account_address: es("HL_ACCOUNT_ADDRESS") };
+    let entropy_hl_creds = HlCreds {
+        private_key: es("HL_PRIVATE_KEY"),
+        account_address: es("HL_ACCOUNT_ADDRESS"),
+    };
     // Label: "ENTROPY" for io (backward compat), uppercase dex name for others
-    let entropy_label = if entropy_dex == "io" { "ENTROPY".to_string() } else { entropy_dex.to_uppercase() };
+    let entropy_label = if entropy_dex == "io" {
+        "ENTROPY".to_string()
+    } else {
+        entropy_dex.to_uppercase()
+    };
     let entropy = VenueConf {
         key: "entropy".into(),
         kind: ConfVenueKind::Hl,
         label: entropy_label,
         symbol: symbol.clone(),
         fee_bps: get_f(&raw, "entropy", "taker_fee_bps", 0.9)?,
+        maker_fee_bps: get_f(&raw, "entropy", "maker_fee_bps", 0.0)?,
         cap_usd: get_f(&raw, "entropy", "max_position_usd", 1000.0)?,
         orders_per_min: get_i(&raw, "entropy", "max_orders_per_min", 120)?,
         hl_dex: entropy_dex,
@@ -1403,13 +1931,14 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
                  share_nonces_with, shared margin accounting, and shadow identity injection are not ported. \
                  Use --hedge lighter or --hedge lighter-rh for cross-venue arbitrage.".into()
             ).into());
-        },
+        }
         "variational" => VenueConf {
             key: "hedge".into(),
             kind: ConfVenueKind::Variational,
             label: "VAR".into(),
             symbol: var_symbol_alias(&symbol),
             fee_bps: get_f(&raw, "hedge", "taker_fee_bps", 0.0)?,
+            maker_fee_bps: get_f(&raw, "hedge", "maker_fee_bps", 0.0)?,
             cap_usd: get_f(&raw, "hedge", "max_position_usd", 1000.0)?,
             orders_per_min: get_i(&raw, "hedge", "max_orders_per_min", 30)?,
             hl_dex: String::new(),
@@ -1427,15 +1956,25 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
             let fee_bps = get_f(&raw, "hedge", "taker_fee_bps", 0.0)?;
             let cap_usd = get_f(&raw, "hedge", "max_position_usd", 1000.0)?;
             let orders_per_min = get_i(&raw, "hedge", "max_orders_per_min", 30)?;
-            let profile = lighter_profile(hedge_venue)
-                .ok_or_else(|| LoadError::Other(format!("KeyError: {}", crate::pyfmt::repr_str(hedge_venue))))?;
-            let creds = if live_env { lighter_creds_from_env(&symbol)? } else { LighterCreds::default() };
+            let profile = lighter_profile(hedge_venue).ok_or_else(|| {
+                LoadError::Other(format!("KeyError: {}", crate::pyfmt::repr_str(hedge_venue)))
+            })?;
+            let creds = if live_env {
+                lighter_creds_from_env(&symbol)?
+            } else {
+                LighterCreds::default()
+            };
             VenueConf {
                 key: "hedge".into(),
                 kind: ConfVenueKind::Lighter,
-                label: if hedge_venue == "lighter" { "LIGHTER".into() } else { "RH".into() },
+                label: if hedge_venue == "lighter" {
+                    "LIGHTER".into()
+                } else {
+                    "RH".into()
+                },
                 symbol: lighter_symbol_alias(&symbol),
                 fee_bps,
+                maker_fee_bps: get_f(&raw, "hedge", "maker_fee_bps", 0.0)?,
                 cap_usd,
                 orders_per_min,
                 hl_dex: String::new(),
@@ -1453,7 +1992,11 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
     };
 
     // 14. Config(...) keyword arguments, evaluated left to right (config.py:533-602)
-    let midline = thr_f("midline_bps")?;
+    let midline = if lead_lag_enabled {
+        thr_get_f("midline_bps", 0.0)?
+    } else {
+        thr_f("midline_bps")?
+    };
     let close_bps = match thr.get("close_bps") {
         // PY-QUIRK: config.md §8.9 — `close_bps: null` never reaches here (the validator rejects it).
         Some(n) if *n != YamlNode::Null => Some(n.py_float().map_err(other)?),
@@ -1483,6 +2026,7 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
         close_bps,
         band_k,
         band_window_h,
+        band_min_bps,
         band_max_bps,
         take_fraction,
         max_order_notional: get_f(&raw, "sizing", "max_order_notional_usd", 500.0)?,
@@ -1523,7 +2067,12 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
         no_loss_unwind: get_b(&raw, "execution", "no_loss_unwind", true),
         // PY-QUIRK: tests.md Q13 — batch_legs defaults to True, no_open_windows_et to the US open/close.
         batch_legs: get_b(&raw, "execution", "batch_legs", true),
-        no_open_windows_et: get_s(&raw, "execution", "no_open_windows_et", "09:15-09:45,15:45-16:15"),
+        no_open_windows_et: get_s(
+            &raw,
+            "execution",
+            "no_open_windows_et",
+            "09:15-09:45,15:45-16:15",
+        ),
         no_trade_windows_et: get_s(&raw, "execution", "no_trade_windows_et", ""),
         io_momentum_sec: get_f(&raw, "execution", "io_momentum_sec", 0.0)?,
         io_momentum_bps: get_f(&raw, "execution", "io_momentum_bps", 1.0)?,
@@ -1551,13 +2100,15 @@ pub fn load_config(config_file: &Path, env: &EnvSource, symbol: &str, hedge_venu
         // 15-16. risk before single_leg (keyword order)
         risk: risk_conf(raw.get("risk"))?,
         single_leg: single_leg_conf(raw.get("single_leg"))?,
+        lead_lag: lead_lag_conf(raw.get("lead_lag"))?,
         no_loss_exit,
         exit_min_edge_bps,
         take_profit_bps,
         take_profit_margin_bps,
         hard_cap_usd: 0.0,
         hl_api_url: HL_API_URL.to_string(),
-        hl_ws_url: HL_WS_URL.to_string(),
+        hl_ws_url,
+        fee_guard,
     };
     Ok(cfg)
 }
@@ -1581,7 +2132,10 @@ pub fn env_i(name: &str) -> Result<Option<i64>, LoadError> {
         Some(v) => {
             let s = v.to_string_lossy().to_string();
             crate::pyfmt::py_int_parse(&s).map(Some).ok_or_else(|| {
-                LoadError::Other(format!("ValueError: invalid literal for int() with base 10: {}", crate::pyfmt::repr_str(&s)))
+                LoadError::Other(format!(
+                    "ValueError: invalid literal for int() with base 10: {}",
+                    crate::pyfmt::repr_str(&s)
+                ))
             })
         }
     }
@@ -1590,7 +2144,9 @@ pub fn env_i(name: &str) -> Result<Option<i64>, LoadError> {
 /// Python `str.isdigit()` approximation: non-empty, every char numeric. ASCII digits pass exactly like
 /// Python; non-ASCII numerics pass here and then fail `int()` (Python accepts Unicode decimal digits).
 fn py_isdigit(s: &str) -> bool {
-    !s.is_empty() && s.chars().all(|c| c.is_ascii_digit() || (!c.is_ascii() && c.is_numeric()))
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_digit() || (!c.is_ascii() && c.is_numeric()))
 }
 
 /// `_lighter_creds(symbol)` (config.py:413-430): `LIGHTER_KEY_<SYM>` = `<idx>:<key>` wins, else the
@@ -1604,11 +2160,16 @@ pub fn lighter_creds_from_env(symbol: &str) -> Result<LighterCreds, LoadError> {
             None => (per.as_str(), ""),
         };
         if !py_isdigit(idx.trim()) || key.trim().is_empty() {
-            return Err(ConfigError(format!("{var} must be '<api_key_index>:<api_private_key>'")).into());
+            return Err(
+                ConfigError(format!("{var} must be '<api_key_index>:<api_private_key>'")).into(),
+            );
         }
         let account_index = env_i("LIGHTER_ACCOUNT_INDEX")?;
         let api_key_index = crate::pyfmt::py_int_parse(idx).ok_or_else(|| {
-            LoadError::Other(format!("ValueError: invalid literal for int() with base 10: {}", crate::pyfmt::repr_str(idx)))
+            LoadError::Other(format!(
+                "ValueError: invalid literal for int() with base 10: {}",
+                crate::pyfmt::repr_str(idx)
+            ))
         })?;
         return Ok(LighterCreds {
             account_index,
@@ -1624,12 +2185,18 @@ pub fn lighter_creds_from_env(symbol: &str) -> Result<LighterCreds, LoadError> {
 }
 
 /// Items of a `raw.get(section) or {}` section.
-fn section_items(section: Option<&YamlNode>, name: &str) -> Result<Vec<(String, YamlNode)>, ConfigError> {
+fn section_items(
+    section: Option<&YamlNode>,
+    name: &str,
+) -> Result<Vec<(String, YamlNode)>, ConfigError> {
     let Some(sec) = section.filter(|s| s.truthy()) else {
         return Ok(Vec::new());
     };
     let Some(pairs) = sec.as_map() else {
-        return Err(ConfigError(format!("AttributeError: '{}' object has no attribute 'items'", sec.py_type_name())));
+        return Err(ConfigError(format!(
+            "AttributeError: '{}' object has no attribute 'items'",
+            sec.py_type_name()
+        )));
     };
     let mut out = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
@@ -1647,7 +2214,8 @@ fn section_items(section: Option<&YamlNode>, name: &str) -> Result<Vec<(String, 
 }
 
 fn coerce_f(name: &str, v: &YamlNode) -> Result<f64, ConfigError> {
-    v.py_float().map_err(|e| ConfigError(format!("{name}: {e}")))
+    v.py_float()
+        .map_err(|e| ConfigError(format!("{name}: {e}")))
 }
 
 /// `_risk_conf(r)` (config.py:618-628): coercion by default type + the three validation rules
@@ -1672,7 +2240,9 @@ pub fn risk_conf(section: Option<&YamlNode>) -> Result<RiskConf, ConfigError> {
             "gate_fail_closed" => rc.gate_fail_closed = v.truthy(),
             _ => {
                 // Python: TypeError (unreachable after `_validate`)
-                return Err(ConfigError(format!("RiskConf.__init__() got an unexpected keyword argument '{k}'")));
+                return Err(ConfigError(format!(
+                    "RiskConf.__init__() got an unexpected keyword argument '{k}'"
+                )));
             }
         }
     }
@@ -1681,10 +2251,14 @@ pub fn risk_conf(section: Option<&YamlNode>) -> Result<RiskConf, ConfigError> {
         && rc.topup_distance < rc.min_open_distance
         && rc.min_open_distance < 1.0)
     {
-        return Err(ConfigError("risk: need 0 < hard_distance < topup_distance < min_open_distance < 1".into()));
+        return Err(ConfigError(
+            "risk: need 0 < hard_distance < topup_distance < min_open_distance < 1".into(),
+        ));
     }
     if !(rc.topup_distance < rc.topup_target_distance && rc.topup_target_distance < 1.0) {
-        return Err(ConfigError("risk: topup_target_distance must exceed topup_distance".into()));
+        return Err(ConfigError(
+            "risk: topup_target_distance must exceed topup_distance".into(),
+        ));
     }
     if !(0.0 < rc.reduce_frac && rc.reduce_frac <= 1.0) {
         return Err(ConfigError("risk.reduce_frac must be in (0, 1]".into()));
@@ -1705,20 +2279,266 @@ pub fn single_leg_conf(section: Option<&YamlNode>) -> Result<SingleLegConf, Conf
             "max_inventory_usd" => c.max_inventory_usd = coerce_f(&k, &v)?,
             "clip_usd" => c.clip_usd = coerce_f(&k, &v)?,
             _ => {
-                return Err(ConfigError(format!("SingleLegConf.__init__() got an unexpected keyword argument '{k}'")));
+                return Err(ConfigError(format!(
+                    "SingleLegConf.__init__() got an unexpected keyword argument '{k}'"
+                )));
             }
         }
     }
     if c.enabled {
         if !(0.0 <= c.exit_bps && c.exit_bps < c.entry_bps) {
-            return Err(ConfigError("single_leg: need 0 <= exit_bps < entry_bps".into()));
+            return Err(ConfigError(
+                "single_leg: need 0 <= exit_bps < entry_bps".into(),
+            ));
         }
         if c.stop_bps <= 0.0 || c.time_stop_sec <= 0.0 || c.clip_usd <= 0.0 {
-            return Err(ConfigError("single_leg: stop_bps, time_stop_sec, clip_usd must be > 0".into()));
+            return Err(ConfigError(
+                "single_leg: stop_bps, time_stop_sec, clip_usd must be > 0".into(),
+            ));
         }
         if c.clip_usd > c.max_inventory_usd {
-            return Err(ConfigError("single_leg: clip_usd must not exceed max_inventory_usd".into()));
+            return Err(ConfigError(
+                "single_leg: clip_usd must not exceed max_inventory_usd".into(),
+            ));
         }
+    }
+    Ok(c)
+}
+
+/// `lead_lag_conf(section)`: parse the `lead_lag` YAML section; strict range validation only when
+/// `enabled == true` (so an existing config can carry a disabled block without surprising errors).
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN must fail these range checks explicitly
+pub fn lead_lag_conf(section: Option<&YamlNode>) -> Result<LeadLagConf, ConfigError> {
+    let mut c = LeadLagConf::default();
+    for (k, v) in section_items(section, "LeadLagConf")? {
+        let f = || coerce_f(&k, &v);
+        match k.as_str() {
+            "enabled" => c.enabled = v.truthy(),
+            "leader_mode" => c.leader_mode = v.py_str(),
+            "price_source" => c.price_source = v.py_str(),
+            "stats_window_sec" => c.stats_window_sec = f()?,
+            "basis_window_sec" => c.basis_window_sec = f()?,
+            "grid_ms" => c.grid_ms = v.py_int().map_err(|e| ConfigError(format!("{k}: {e}")))?,
+            "max_lag_sec" => c.max_lag_sec = f()?,
+            "stats_refresh_sec" => c.stats_refresh_sec = f()?,
+            "min_grid_samples" => {
+                c.min_grid_samples = v.py_int().map_err(|e| ConfigError(format!("{k}: {e}")))?
+            }
+            "min_basis_samples" => {
+                c.min_basis_samples = v.py_int().map_err(|e| ConfigError(format!("{k}: {e}")))?
+            }
+            "require_empirical_edge" => c.require_empirical_edge = v.truthy(),
+            "min_llr" => c.min_llr = f()?,
+            "min_lead_corr" => c.min_lead_corr = f()?,
+            "min_impulse_samples" => {
+                c.min_impulse_samples = v.py_int().map_err(|e| ConfigError(format!("{k}: {e}")))?
+            }
+            "min_follow_beta" => c.min_follow_beta = f()?,
+            "min_hit_rate" => c.min_hit_rate = f()?,
+            "prior_beta" => c.prior_beta = f()?,
+            "beta_cap" => c.beta_cap = f()?,
+            "empirical_horizon_sec" => c.empirical_horizon_sec = f()?,
+            "empirical_max_events" => {
+                c.empirical_max_events = v.py_int().map_err(|e| ConfigError(format!("{k}: {e}")))?
+            }
+            "impulse_window_sec" => c.impulse_window_sec = f()?,
+            "min_impulse_bps" => c.min_impulse_bps = f()?,
+            "min_impulse_zscore" => c.min_impulse_zscore = f()?,
+            "vol_floor_bps" => c.vol_floor_bps = f()?,
+            "signal_persist_sec" => c.signal_persist_sec = f()?,
+            "max_leader_retrace_frac" => c.max_leader_retrace_frac = f()?,
+            "min_disloc_bps" => c.min_disloc_bps = f()?,
+            "max_follower_caught_frac" => c.max_follower_caught_frac = f()?,
+            "min_net_edge_bps" => c.min_net_edge_bps = f()?,
+            "latency_slip_buffer_bps" => c.latency_slip_buffer_bps = f()?,
+            "entropy_order_latency_ms" => c.entropy_order_latency_ms = f()?,
+            "hedge_order_latency_ms" => c.hedge_order_latency_ms = f()?,
+            "entropy_feed_age_prior_ms" => c.entropy_feed_age_prior_ms = f()?,
+            "hedge_feed_age_prior_ms" => c.hedge_feed_age_prior_ms = f()?,
+            "min_feed_age_samples" => {
+                c.min_feed_age_samples = v.py_int().map_err(|e| ConfigError(format!("{k}: {e}")))?
+            }
+            "max_leader_ex_age_ms" => c.max_leader_ex_age_ms = f()?,
+            "max_follower_ex_age_ms" => c.max_follower_ex_age_ms = f()?,
+            "entry_slippage_bps" => c.entry_slippage_bps = f()?,
+            "max_follower_spread_bps" => c.max_follower_spread_bps = f()?,
+            "max_leader_spread_bps" => c.max_leader_spread_bps = f()?,
+            "max_volatility_bps" => c.max_volatility_bps = f()?,
+            "max_position_usd" => c.max_position_usd = f()?,
+            "max_order_notional_usd" => c.max_order_notional_usd = f()?,
+            "min_hold_sec" => c.min_hold_sec = f()?,
+            "max_hold_sec" => c.max_hold_sec = f()?,
+            "adaptive_timeout_mult" => c.adaptive_timeout_mult = f()?,
+            "take_fraction" => c.take_fraction = f()?,
+            "take_profit_bps" => c.take_profit_bps = f()?,
+            "tp_capture_frac" => c.tp_capture_frac = f()?,
+            "min_tp_bps" => c.min_tp_bps = f()?,
+            "converge_exit_bps" => c.converge_exit_bps = f()?,
+            "trailing_activate_bps" => c.trailing_activate_bps = f()?,
+            "trailing_drawdown_bps" => c.trailing_drawdown_bps = f()?,
+            "leader_reversal_stop_bps" => c.leader_reversal_stop_bps = f()?,
+            "leader_retrace_stop_bps" => c.leader_retrace_stop_bps = f()?,
+            "disloc_vanish_bps" => c.disloc_vanish_bps = f()?,
+            "adverse_stop_bps" => c.adverse_stop_bps = f()?,
+            "exit_slippage_bps" => c.exit_slippage_bps = f()?,
+            "stop_slippage_bps" => c.stop_slippage_bps = f()?,
+            "max_exit_slippage_bps" => c.max_exit_slippage_bps = f()?,
+            "exit_retry_sec" => c.exit_retry_sec = f()?,
+            "max_exit_retries" => {
+                c.max_exit_retries = v.py_int().map_err(|e| ConfigError(format!("{k}: {e}")))?
+            }
+            "leader_stale_exit_sec" => c.leader_stale_exit_sec = f()?,
+            "post_trade_cooldown_sec" => c.post_trade_cooldown_sec = f()?,
+            "post_loss_cooldown_sec" => c.post_loss_cooldown_sec = f()?,
+            "max_consecutive_losses" => {
+                c.max_consecutive_losses =
+                    v.py_int().map_err(|e| ConfigError(format!("{k}: {e}")))?
+            }
+            "loss_cooldown_sec" => c.loss_cooldown_sec = f()?,
+            "daily_loss_stop_usd" => c.daily_loss_stop_usd = f()?,
+            "flatten_on_shutdown" => c.flatten_on_shutdown = v.truthy(),
+            _ => {
+                return Err(ConfigError(format!(
+                    "LeadLagConf.__init__() got an unexpected keyword argument '{k}'"
+                )))
+            }
+        }
+    }
+    if !c.enabled {
+        return Ok(c);
+    }
+    if !matches!(c.leader_mode.as_str(), "entropy" | "hedge" | "auto") {
+        return Err(ConfigError(
+            "lead_lag.leader_mode must be 'entropy', 'hedge' or 'auto' / leader_mode 取值非法"
+                .into(),
+        ));
+    }
+    if !matches!(c.price_source.as_str(), "mid" | "micro") {
+        return Err(ConfigError(
+            "lead_lag.price_source must be 'mid' or 'micro' / price_source 取值非法".into(),
+        ));
+    }
+    if !(50..=2000).contains(&c.grid_ms) {
+        return Err(ConfigError("lead_lag.grid_ms must be in 50..=2000".into()));
+    }
+    if !(c.max_lag_sec > 0.0) || c.max_lag_sec * 1000.0 < c.grid_ms as f64 {
+        return Err(ConfigError(
+            "lead_lag.max_lag_sec must cover at least one grid step".into(),
+        ));
+    }
+    if !(c.stats_window_sec > c.max_lag_sec && c.stats_window_sec > 0.0) {
+        return Err(ConfigError(
+            "lead_lag.stats_window_sec must exceed max_lag_sec".into(),
+        ));
+    }
+    if !(c.basis_window_sec > 0.0) {
+        return Err(ConfigError("lead_lag.basis_window_sec must be > 0".into()));
+    }
+    if !(c.min_impulse_bps > 0.0
+        && c.min_disloc_bps > 0.0
+        && c.min_net_edge_bps > 0.0
+        && c.impulse_window_sec > 0.0)
+    {
+        return Err(ConfigError(
+            "lead_lag: min_impulse_bps, min_disloc_bps, min_net_edge_bps and impulse_window_sec must be > 0".into(),
+        ));
+    }
+    if !(c.take_fraction > 0.0 && c.take_fraction <= 1.0) {
+        return Err(ConfigError(
+            "lead_lag.take_fraction must be in (0, 1]".into(),
+        ));
+    }
+    if !(c.prior_beta > 0.0 && c.prior_beta <= c.beta_cap && c.beta_cap <= 1.5) {
+        return Err(ConfigError(
+            "lead_lag: need 0 < prior_beta <= beta_cap <= 1.5".into(),
+        ));
+    }
+    if !(0.0 <= c.max_follower_caught_frac && c.max_follower_caught_frac < 1.0) {
+        return Err(ConfigError(
+            "lead_lag.max_follower_caught_frac must be in [0, 1)".into(),
+        ));
+    }
+    if !(0.0 <= c.max_leader_retrace_frac && c.max_leader_retrace_frac < 1.0) {
+        return Err(ConfigError(
+            "lead_lag.max_leader_retrace_frac must be in [0, 1)".into(),
+        ));
+    }
+    if !(c.max_order_notional_usd > 0.0) {
+        return Err(ConfigError(
+            "lead_lag.max_order_notional_usd must be > 0".into(),
+        ));
+    }
+    if c.max_position_usd != 0.0 && c.max_position_usd < c.max_order_notional_usd {
+        return Err(ConfigError(
+            "lead_lag.max_position_usd must be >= max_order_notional_usd (or 0 = close only)"
+                .into(),
+        ));
+    }
+    if !(0.0 <= c.min_hold_sec && c.min_hold_sec < c.max_hold_sec) {
+        return Err(ConfigError(
+            "lead_lag: need 0 <= min_hold_sec < max_hold_sec".into(),
+        ));
+    }
+    if !(c.adverse_stop_bps > 0.0 && c.leader_reversal_stop_bps > 0.0) {
+        return Err(ConfigError(
+            "lead_lag: adverse_stop_bps and leader_reversal_stop_bps must be > 0".into(),
+        ));
+    }
+    if !(c.take_profit_bps >= c.min_tp_bps && c.min_tp_bps > 0.0) {
+        return Err(ConfigError(
+            "lead_lag: need take_profit_bps >= min_tp_bps > 0".into(),
+        ));
+    }
+    if !(c.exit_slippage_bps >= 0.0
+        && c.stop_slippage_bps >= c.exit_slippage_bps
+        && c.max_exit_slippage_bps >= c.stop_slippage_bps)
+    {
+        return Err(ConfigError(
+            "lead_lag: need 0 <= exit_slippage_bps <= stop_slippage_bps <= max_exit_slippage_bps"
+                .into(),
+        ));
+    }
+    if !(c.daily_loss_stop_usd > 0.0 && c.leader_stale_exit_sec > 0.0) {
+        return Err(ConfigError(
+            "lead_lag: daily_loss_stop_usd and leader_stale_exit_sec must be > 0".into(),
+        ));
+    }
+    if !(c.vol_floor_bps > 0.0) {
+        return Err(ConfigError("lead_lag.vol_floor_bps must be > 0".into()));
+    }
+    if !(c.stats_refresh_sec > 0.0) {
+        return Err(ConfigError("lead_lag.stats_refresh_sec must be > 0".into()));
+    }
+    if !(c.exit_retry_sec > 0.0) {
+        return Err(ConfigError("lead_lag.exit_retry_sec must be > 0".into()));
+    }
+    if !(c.signal_persist_sec >= 0.0) {
+        return Err(ConfigError(
+            "lead_lag.signal_persist_sec must be >= 0".into(),
+        ));
+    }
+    if !(c.min_impulse_zscore >= 0.0) {
+        return Err(ConfigError(
+            "lead_lag.min_impulse_zscore must be >= 0".into(),
+        ));
+    }
+    if !(c.entropy_order_latency_ms >= 0.0
+        && c.hedge_order_latency_ms >= 0.0
+        && c.entropy_feed_age_prior_ms >= 0.0
+        && c.hedge_feed_age_prior_ms >= 0.0
+        && c.max_leader_ex_age_ms >= 0.0
+        && c.max_follower_ex_age_ms >= 0.0)
+    {
+        return Err(ConfigError(
+            "lead_lag: order_latency_ms, feed_age_prior_ms and max_*_ex_age_ms must be >= 0".into(),
+        ));
+    }
+    if c.min_grid_samples < 1 || c.min_basis_samples < 1 || c.min_impulse_samples < 1
+        || c.empirical_max_events < 1 || c.min_feed_age_samples < 1
+    {
+        return Err(ConfigError(
+            "lead_lag: min_grid_samples, min_basis_samples, min_impulse_samples, empirical_max_events and min_feed_age_samples must be >= 1".into(),
+        ));
     }
     Ok(c)
 }
@@ -1727,9 +2547,15 @@ pub fn single_leg_conf(section: Option<&YamlNode>) -> Result<SingleLegConf, Conf
 /// `entropy.hl_creds = HlCreds{private_key: None, account_address: Some(addr)}` and
 /// `hedge.lighter_creds = LighterCreds{account_index: Some(idx), api_key_index: None, api_private_key: None}`.
 pub fn inject_read_identity(cfg: &mut Config, hl_address: &str, lighter_account_index: i64) {
-    cfg.entropy.hl_creds = Some(HlCreds { private_key: None, account_address: Some(hl_address.to_string()) });
+    cfg.entropy.hl_creds = Some(HlCreds {
+        private_key: None,
+        account_address: Some(hl_address.to_string()),
+    });
     if cfg.hedge.kind == ConfVenueKind::Lighter {
-        cfg.hedge.lighter_creds =
-            Some(LighterCreds { account_index: Some(lighter_account_index), api_key_index: None, api_private_key: None });
+        cfg.hedge.lighter_creds = Some(LighterCreds {
+            account_index: Some(lighter_account_index),
+            api_key_index: None,
+            api_private_key: None,
+        });
     }
 }

@@ -1,0 +1,17 @@
+# Local Hyperliquid WebSocket feed hub: systemctl enable --now hl-hub
+[Unit]
+Description=Local Hyperliquid WebSocket feed hub (multiplexes l2Book/bbo over <=2 upstream sockets)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=bot
+WorkingDirectory=/opt/bot
+ExecStart=/opt/bot/bin/hl-hub --listen 127.0.0.1:8787 --upstream-sockets 2 --status-interval-sec 60
+StandardError=append:/opt/bot/logs/hl-hub.log
+Restart=always
+RestartSec=2
+LimitNOFILE=4096
+
+[Install]
+WantedBy=multi-user.target

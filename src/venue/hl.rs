@@ -38,6 +38,63 @@ pub const INFO_TIMEOUT_SEC: f64 = 10.0;
 pub const HL_MIN_QUOTE: f64 = 10.0;
 /// `_poll_cloid` sleep between polls (venue_hl.py:254, 265).
 pub const POLL_SLEEP_SEC: f64 = 0.5;
+/// Hyperliquid base tier-0 taker fee (bps) used to compute HIP-3 builder-dex effective taker fees:
+/// `base_dex = HL_BASE_TAKER_FEE_BPS * (1.0 + deployer_fee_scale)` and `0.1 * base_dex` when
+/// `growthMode == "enabled"` (90% discount, e.g. `xyz` with scale `1.0` -> `0.9` bps vs `9.0` bps).
+pub const HL_BASE_TAKER_FEE_BPS: f64 = 4.5;
+
+/// Live HIP-3 fee parameters derived from HL `meta` (`growthMode` + `deployerFeeScale`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HlLiveFeeInfo {
+    pub growth_mode_enabled: bool,
+    pub deployer_fee_scale: f64,
+    pub effective_taker_fee_bps: f64,
+}
+
+/// Parse live effective taker fee info from a single HL `meta.universe[i]` asset object.
+/// `deployerFeeScale` defaults to `1.0` when absent/unparseable; `growthMode == "enabled"`
+/// applies the 90% HIP-3 growth-mode discount (`/ 10.0`).
+pub fn parse_asset_live_fee(asset: &Value) -> HlLiveFeeInfo {
+    let growth_mode_enabled = asset
+        .get("growthMode")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "enabled");
+    let deployer_fee_scale = asset
+        .get("deployerFeeScale")
+        .and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        })
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(1.0);
+    let base_dex = HL_BASE_TAKER_FEE_BPS * (1.0 + deployer_fee_scale);
+    let effective_taker_fee_bps = if growth_mode_enabled {
+        base_dex / 10.0
+    } else {
+        base_dex
+    };
+    HlLiveFeeInfo {
+        growth_mode_enabled,
+        deployer_fee_scale,
+        effective_taker_fee_bps,
+    }
+}
+
+/// Look up `(hl_dex, symbol)` in a raw HL `{"type":"meta","dex":...}` response and compute its
+/// live effective taker fee info.
+pub fn live_fee_from_meta(meta: &Value, hl_dex: &str, symbol: &str) -> Option<HlLiveFeeInfo> {
+    let universe = meta.get("universe")?.as_array()?;
+    let want = format!("{hl_dex}:{symbol}");
+    for a in universe {
+        if a.get("name")
+            .and_then(Value::as_str)
+            .is_some_and(|n| n == want || n == symbol)
+        {
+            return Some(parse_asset_live_fee(a));
+        }
+    }
+    None
+}
 
 /// Market metadata set by `load_market` (venue_hl.py:115-140).
 #[derive(Debug, Clone, PartialEq)]
@@ -50,6 +107,8 @@ pub struct HlMarket {
     /// `10 ** -size_decimals`
     pub min_base: f64,
     pub max_leverage: i64,
+    /// Live fee info parsed from `meta` when `hl_dex == "xyz"` or fee fields are present.
+    pub live_fee: Option<HlLiveFeeInfo>,
 }
 
 /// `_post_exchange` outcome (venue_hl.py:320-334).
@@ -468,6 +527,9 @@ impl Venue for HlVenue {
     fn fee_bps(&self) -> f64 {
         self.conf.fee_bps
     }
+    fn maker_fee_bps(&self) -> f64 {
+        self.conf.maker_fee_bps
+    }
     fn orders_per_min(&self) -> u32 {
         self.conf.orders_per_min.max(0) as u32
     }
@@ -537,7 +599,20 @@ impl Venue for HlVenue {
                 _ => 0,
             };
             let only_iso = py_get(a, "onlyIsolated")?.is_some_and(py_truthy);
-            *self.market.borrow_mut() = Some(HlMarket { coin: coin.clone(), asset_id, size_decimals, min_base, max_leverage });
+            let has_fee_fields = a.get("growthMode").is_some() || a.get("deployerFeeScale").is_some();
+            let live_fee = if hl_dex == "xyz" || has_fee_fields {
+                Some(parse_asset_live_fee(a))
+            } else {
+                None
+            };
+            *self.market.borrow_mut() = Some(HlMarket {
+                coin: coin.clone(),
+                asset_id,
+                size_decimals,
+                min_base,
+                max_leverage,
+                live_fee,
+            });
             // PY-QUIRK: venue-hl §3.4 — trailing space when not isolated-only; maxLev prints the raw value.
             crate::log_info!(
                 names::HL,
@@ -552,6 +627,21 @@ impl Venue for HlVenue {
             return Ok(());
         }
         Err(VenueError::runtime(format!("[{}] {} not found", name, want)))
+    }
+
+    async fn fetch_live_taker_fee_bps(&self) -> Result<Option<f64>, VenueError> {
+        if let Some(f) = self.market.borrow().as_ref().and_then(|m| m.live_fee) {
+            return Ok(Some(f.effective_taker_fee_bps));
+        }
+        if self.conf.hl_dex == "xyz" {
+            let meta = self
+                .info(json!({"type": "meta", "dex": self.conf.hl_dex}))
+                .await?;
+            if let Some(f) = live_fee_from_meta(&meta, &self.conf.hl_dex, &self.conf.symbol) {
+                return Ok(Some(f.effective_taker_fee_bps));
+            }
+        }
+        Ok(None)
     }
 
     /// venue-hl.md §3.5 (LIVE only): HLAccount from conf creds + NonceAllocator from NONCE_SLOTS/NONCE_SLOT;
