@@ -12,7 +12,7 @@ mod support;
 use async_trait::async_trait;
 use entropy_arb_rs::book::{plan_arb, ArbPlan, OrderBook, PlanParams, RawLevel, SharedBook};
 use entropy_arb_rs::clock::{self, TestClock};
-use entropy_arb_rs::config::{ConfVenueKind, Config, RiskConf, SingleLegConf, VenueConf};
+use entropy_arb_rs::config::{ConfVenueKind, Config, FeeGuardMode, RiskConf, SingleLegConf, VenueConf};
 use entropy_arb_rs::engine::lots::{lots_json, parse_lots_json};
 use entropy_arb_rs::engine::scan::{in_no_open_window, is_margin_reject, parse_windows};
 use entropy_arb_rs::engine::{Direction, Engine, Lot, LotH, PathPlan, PendingRead, RunMode};
@@ -330,6 +330,7 @@ fn make_cfg(midline: f64, upper: f64, lower: f64, quiet: f64, dir: &std::path::P
         edge_scale_min_frac: 0.3,
         hl_api_url: "https://api.hyperliquid.xyz".to_string(),
         hl_ws_url: "wss://api.hyperliquid.xyz/ws".to_string(),
+        fee_guard: FeeGuardMode::Auto,
     }
 }
 
@@ -2325,9 +2326,11 @@ fn test_lots_file_matching_the_hedge_leg_survives_a_mid_slice_restart() {
 #[test]
 fn test_startup_fee_guard_blocks_opens_allows_closes_and_handles_errors() {
     run(|| async {
-        // 1. Live fee (9.0 bps) > configured (0.9 bps) -> block NEW OPENS, allow reducing CLOSES (capped to position)
+        // 1. fee_guard=auto on dex=xyz: live (9.0) > configured (0.9) -> block NEW OPENS, allow capped CLOSES
         let t = make_engine_with(0.0, 10.0, 10.0, 0.0, |c| {
+            c.entropy.hl_dex = "xyz".to_string();
             c.entropy.fee_bps = 0.9;
+            c.fee_guard = FeeGuardMode::Auto;
             c.max_order_notional = 100.0;
             c.min_order_notional = 10.0;
         });
@@ -2347,7 +2350,7 @@ fn test_startup_fee_guard_blocks_opens_allows_closes_and_handles_errors() {
         set_book(&t.hb(), 99.98, 100.00, 50.0);
         assert!(t.run_scan().is_none(), "flat open must be blocked when fee_guard is active");
 
-        // Short Entropy (-0.3 base = ~$30), favourable buy-Entropy edge (Entropy ask 99.50 vs Hedge bid 100.00) ->
+        // Short Entropy (-0.3 base = ~$30), favourable buy-Entropy edge ->
         // reducing close IS allowed and capped to <= 0.3 base (cannot overshoot through zero into a new long)
         t.set_pos(-0.3, 0.3);
         set_book(&t.eb(), 99.48, 99.50, 50.0);
@@ -2361,9 +2364,66 @@ fn test_startup_fee_guard_blocks_opens_allows_closes_and_handles_errors() {
             plan.2.qty
         );
 
-        // 2. Live fee (0.9 bps) <= configured (0.9 bps) -> fee guard inactive, opens allowed
-        let t_ok = make_engine_with(0.0, 10.0, 10.0, 0.0, |c| {
+        // 2. fee_guard=auto on dex=io (e.g. 0.1 bps Entropy rebate vs 0.9 bps live) -> warn-only, opens allowed!
+        let t_io = make_engine_with(0.0, 10.0, 10.0, 0.0, |c| {
+            c.entropy.hl_dex = "io".to_string();
+            c.entropy.fee_bps = 0.1;
+            c.fee_guard = FeeGuardMode::Auto;
+        });
+        t_io.e.fee.set(0.1);
+        *t_io.e.live_fee.borrow_mut() = Ok(Some(0.9));
+        msgs();
+        t_io.eng.check_startup_fee_guard().await;
+        assert!(!t_io.eng.st.borrow().fee_guard_block_opens);
+        let io_logs = msgs();
+        assert!(
+            io_logs.iter().any(|m| m.contains("[FEE-GUARD]") && m.contains("warning only")),
+            "{io_logs:?}"
+        );
+        set_book(&t_io.eb(), 100.50, 100.52, 50.0);
+        set_book(&t_io.hb(), 99.98, 100.00, 50.0);
+        assert!(t_io.run_scan().is_some(), "auto on dex=io must warn only and allow opens");
+
+        // 3. fee_guard=block on dex=io -> blocks opens even on io
+        let t_io_blk = make_engine_with(0.0, 10.0, 10.0, 0.0, |c| {
+            c.entropy.hl_dex = "io".to_string();
+            c.entropy.fee_bps = 0.1;
+            c.fee_guard = FeeGuardMode::Block;
+        });
+        t_io_blk.e.fee.set(0.1);
+        *t_io_blk.e.live_fee.borrow_mut() = Ok(Some(0.9));
+        t_io_blk.eng.check_startup_fee_guard().await;
+        assert!(t_io_blk.eng.st.borrow().fee_guard_block_opens);
+
+        // 4. fee_guard=warn on dex=xyz -> warns only, never blocks
+        let t_warn = make_engine_with(0.0, 10.0, 10.0, 0.0, |c| {
+            c.entropy.hl_dex = "xyz".to_string();
             c.entropy.fee_bps = 0.9;
+            c.fee_guard = FeeGuardMode::Warn;
+        });
+        t_warn.e.fee.set(0.9);
+        *t_warn.e.live_fee.borrow_mut() = Ok(Some(9.0));
+        t_warn.eng.check_startup_fee_guard().await;
+        assert!(!t_warn.eng.st.borrow().fee_guard_block_opens);
+
+        // 5. fee_guard=off on dex=xyz -> skips check completely (no logs, no block)
+        let t_off = make_engine_with(0.0, 10.0, 10.0, 0.0, |c| {
+            c.entropy.hl_dex = "xyz".to_string();
+            c.entropy.fee_bps = 0.9;
+            c.fee_guard = FeeGuardMode::Off;
+        });
+        t_off.e.fee.set(0.9);
+        *t_off.e.live_fee.borrow_mut() = Ok(Some(9.0));
+        msgs();
+        t_off.eng.check_startup_fee_guard().await;
+        assert!(!t_off.eng.st.borrow().fee_guard_block_opens);
+        assert!(msgs().is_empty(), "fee_guard=off must skip the check without logging");
+
+        // 6. Live fee (0.9 bps) <= configured (0.9 bps) on xyz -> fee guard inactive, opens allowed
+        let t_ok = make_engine_with(0.0, 10.0, 10.0, 0.0, |c| {
+            c.entropy.hl_dex = "xyz".to_string();
+            c.entropy.fee_bps = 0.9;
+            c.fee_guard = FeeGuardMode::Auto;
         });
         t_ok.e.fee.set(0.9);
         *t_ok.e.live_fee.borrow_mut() = Ok(Some(0.9));
@@ -2373,9 +2433,11 @@ fn test_startup_fee_guard_blocks_opens_allows_closes_and_handles_errors() {
         set_book(&t_ok.hb(), 99.98, 100.00, 50.0);
         assert!(t_ok.run_scan().is_some(), "open must be allowed when configured >= live fee");
 
-        // 3. Metadata fetch error -> warn only, do NOT block opens
+        // 7. Metadata fetch error -> warn only, do NOT block opens
         let t_err = make_engine_with(0.0, 10.0, 10.0, 0.0, |c| {
+            c.entropy.hl_dex = "xyz".to_string();
             c.entropy.fee_bps = 0.9;
+            c.fee_guard = FeeGuardMode::Auto;
         });
         t_err.e.fee.set(0.9);
         *t_err.e.live_fee.borrow_mut() = Err(VenueError::timeout());

@@ -699,6 +699,7 @@ fn shadow_startup_does_not_import_the_live_chain_position() {
 fn fee_guard_blocks_lead_lag_entry_but_allows_exit_and_ignores_lookup_error() {
     let dir = tmp_dir();
     let mut cfg = load_cfg(&dir);
+    cfg.entropy.hl_dex = "xyz".to_string();
     cfg.entropy.fee_bps = 0.9;
     cfg.lead_lag.leader_stale_exit_sec = 1_000.0;
     cfg.staleness_sec = 1_000.0;

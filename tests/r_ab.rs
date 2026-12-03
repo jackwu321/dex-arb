@@ -687,6 +687,7 @@ mod lots_handoff {
             edge_scale_min_frac: 0.3,
             hl_api_url: "https://api.hyperliquid.xyz".into(),
             hl_ws_url: "wss://api.hyperliquid.xyz/ws".into(),
+            fee_guard: entropy_arb_rs::config::FeeGuardMode::Auto,
         }
     }
 

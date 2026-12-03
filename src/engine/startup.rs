@@ -183,33 +183,64 @@ impl Engine {
 
     /// Startup live fee guard (both strategies): compare each venue's configured `taker_fee_bps`
     /// against its live effective taker fee (e.g. HL `xyz` `growthMode` / `deployerFeeScale`).
-    /// If any venue's live fee exceeds the configured fee, log a WARNING and set
-    /// `fee_guard_block_opens = true` so neither strategy opens new positions (closes/exits remain
-    /// allowed). Errors from the live metadata lookup warn only and do not block trading.
+    /// Controlled by `entropy.fee_guard`:
+    /// * `auto` (default): block new opens on `dex: xyz`, warn-only on other dexes (e.g. `io` rebates)
+    /// * `block`: always block new opens on any dex
+    /// * `warn`: log warning only, never block opens
+    /// * `off`: skip the check completely
+    /// Closes/exits remain allowed when blocked. Errors from the live lookup warn only.
     pub async fn check_startup_fee_guard(&self) {
+        let mode = self.cfg.borrow().fee_guard;
+        if mode == crate::config::FeeGuardMode::Off {
+            return;
+        }
         for id in VenueId::ALL {
             let v = Rc::clone(self.v(id));
             let configured = v.fee_bps();
+            let hl_dex = {
+                let cfg = self.cfg.borrow();
+                match id {
+                    VenueId::Entropy => cfg.entropy.hl_dex.clone(),
+                    VenueId::Hedge => cfg.hedge.hl_dex.clone(),
+                }
+            };
             match v.fetch_live_taker_fee_bps().await {
                 Ok(Some(live_bps)) => {
                     if configured + 1e-6 < live_bps {
-                        self.st.borrow_mut().fee_guard_block_opens = true;
-                        log_warning!(
-                            ENGINE,
-                            "[FEE-GUARD] %s(%s) configured taker_fee_bps=%.2f < live %.2f bps (check HL growthMode/deployerFeeScale) — refusing NEW OPENS (closes still allowed)",
-                            v.name(),
-                            v.symbol(),
-                            configured,
-                            live_bps
-                        );
+                        if mode.should_block(&hl_dex) {
+                            self.st.borrow_mut().fee_guard_block_opens = true;
+                            log_warning!(
+                                ENGINE,
+                                "[FEE-GUARD] %s(%s) configured taker_fee_bps=%.2f < live %.2f bps (dex=%s, fee_guard=%s) — refusing NEW OPENS (closes still allowed)",
+                                v.name(),
+                                v.symbol(),
+                                configured,
+                                live_bps,
+                                hl_dex,
+                                mode.as_str()
+                            );
+                        } else {
+                            log_warning!(
+                                ENGINE,
+                                "[FEE-GUARD] %s(%s) configured taker_fee_bps=%.2f < live %.2f bps (dex=%s, fee_guard=%s) — warning only (opens still allowed)",
+                                v.name(),
+                                v.symbol(),
+                                configured,
+                                live_bps,
+                                hl_dex,
+                                mode.as_str()
+                            );
+                        }
                     } else {
                         log_info!(
                             ENGINE,
-                            "[FEE-GUARD] %s(%s) fee check ok: configured=%.2f bps >= live=%.2f bps",
+                            "[FEE-GUARD] %s(%s) fee check ok: configured=%.2f bps >= live=%.2f bps (dex=%s, fee_guard=%s)",
                             v.name(),
                             v.symbol(),
                             configured,
-                            live_bps
+                            live_bps,
+                            hl_dex,
+                            mode.as_str()
                         );
                     }
                 }

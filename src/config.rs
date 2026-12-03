@@ -413,6 +413,48 @@ impl LeadLagConf {
     }
 }
 
+/// Startup live fee check mode (`entropy.fee_guard`, default `auto`):
+/// * `Auto` — block new opens when `configured < live` on `dex: xyz`; warn-only on other dexes (e.g. `io` rebates).
+/// * `Block` — always block new opens when `configured < live` on any dex.
+/// * `Warn` — check and log warning if `configured < live`, never block opens.
+/// * `Off` — skip the startup live fee check entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FeeGuardMode {
+    #[default]
+    Auto,
+    Block,
+    Warn,
+    Off,
+}
+
+impl FeeGuardMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "auto" => Some(Self::Auto),
+            "block" => Some(Self::Block),
+            "warn" => Some(Self::Warn),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Block => "block",
+            Self::Warn => "warn",
+            Self::Off => "off",
+        }
+    }
+    /// Whether a fee mismatch (`configured < live`) blocks new opens for `hl_dex`.
+    pub fn should_block(self, hl_dex: &str) -> bool {
+        match self {
+            Self::Auto => hl_dex == "xyz",
+            Self::Block => true,
+            Self::Warn | Self::Off => false,
+        }
+    }
+}
+
 /// config.py:147-258. Field names = Python names. `midline_bps` (and the dual-track fields) are MUTATED
 /// at runtime by the midline code (engine.py:2106-2145), which is why the engine keeps `Config` in a
 /// `RefCell`. Defaults applied by `load_config` are in config.md §2.5.
@@ -532,6 +574,7 @@ pub struct Config {
     pub edge_scale_min_frac: f64,
     pub hl_api_url: String,
     pub hl_ws_url: String,
+    pub fee_guard: FeeGuardMode,
 }
 
 impl Config {
@@ -1260,6 +1303,7 @@ static SCHEMA: &[(&str, &[(&str, SchemaType)])] = &[
         &[
             ("dex", S),
             ("ws_url", S),
+            ("fee_guard", S),
             ("taker_fee_bps", F),
             ("maker_fee_bps", F),
             ("max_position_usd", F),
@@ -1508,7 +1552,11 @@ pub fn validate(root: &YamlNode) -> Result<(), ConfigError> {
                 SchemaType::Float => matches!(v2, YamlNode::Int(_) | YamlNode::Float(_)),
                 SchemaType::Int => matches!(v2, YamlNode::Int(_)),
                 SchemaType::Bool => matches!(v2, YamlNode::Bool(_)),
-                SchemaType::Str => matches!(v2, YamlNode::Str(_)),
+                // YAML 1.1 parses unquoted `off` as `Bool(false)`; accept it for `entropy.fee_guard`.
+                SchemaType::Str => {
+                    matches!(v2, YamlNode::Str(_))
+                        || (here2 == "entropy.fee_guard" && matches!(v2, YamlNode::Bool(false)))
+                }
             };
             if !ok {
                 let what = match want {
@@ -1822,6 +1870,20 @@ pub fn load_config(
         ))
         .into());
     }
+    let fee_guard = match raw.get("entropy").and_then(|s| s.get("fee_guard")) {
+        None | Some(YamlNode::Null) => FeeGuardMode::Auto,
+        // YAML 1.1 resolves unquoted `off` to Bool(false)
+        Some(YamlNode::Bool(false)) => FeeGuardMode::Off,
+        Some(node) => {
+            let s = node.py_str();
+            FeeGuardMode::parse(&s).ok_or_else(|| {
+                ConfigError(format!(
+                    "'entropy.fee_guard' must be 'auto', 'block', 'warn', or 'off', got {}",
+                    crate::pyfmt::repr_str(&s)
+                ))
+            })?
+        }
+    };
 
     // 11. Entropy venue
     let entropy_hl_creds = HlCreds {
@@ -2043,6 +2105,7 @@ pub fn load_config(
         hard_cap_usd: 0.0,
         hl_api_url: HL_API_URL.to_string(),
         hl_ws_url,
+        fee_guard,
     };
     Ok(cfg)
 }

@@ -1019,3 +1019,35 @@ fn lighter_symbol_alias_maps_listed_names_only() {
     assert_eq!(config::lighter_symbol_alias("ABCX"), "ABCXUSD");
     assert_eq!(config::lighter_symbol_alias("TKN"), "TKN");
 }
+
+#[test]
+fn test_entropy_fee_guard_config_and_validation() {
+    use config::FeeGuardMode;
+    let cfg = load(MINIMAL, "NVDA", "lighter").expect("default loads");
+    assert_eq!(cfg.fee_guard, FeeGuardMode::Auto);
+    assert!(FeeGuardMode::Auto.should_block("xyz"));
+    assert!(!FeeGuardMode::Auto.should_block("io"));
+    assert!(FeeGuardMode::Block.should_block("xyz"));
+    assert!(FeeGuardMode::Block.should_block("io"));
+    assert!(!FeeGuardMode::Warn.should_block("xyz"));
+    assert!(!FeeGuardMode::Off.should_block("xyz"));
+
+    for (raw, want) in [
+        ("auto", FeeGuardMode::Auto),
+        ("block", FeeGuardMode::Block),
+        ("warn", FeeGuardMode::Warn),
+        ("off", FeeGuardMode::Off),
+        ("\"off\"", FeeGuardMode::Off),
+    ] {
+        let yaml = format!("{MINIMAL}\nentropy: {{dex: xyz, fee_guard: {raw}}}\n");
+        let c = load(&yaml, "NVDA", "lighter").expect(raw);
+        assert_eq!(c.fee_guard, want);
+    }
+
+    let bad = format!("{MINIMAL}\nentropy: {{dex: xyz, fee_guard: strict}}\n");
+    let err = load(&bad, "NVDA", "lighter").unwrap_err();
+    assert!(
+        err.to_string().contains("entropy.fee_guard"),
+        "expected entropy.fee_guard ConfigError, got: {err}"
+    );
+}
