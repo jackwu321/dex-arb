@@ -929,6 +929,12 @@ fn replay_bbo_csv(
             VenueId::Entropy => (r.entropy, r.hedge),
             VenueId::Hedge => (r.hedge, r.entropy),
         };
+        let exec_latency_sec = est.exec_latency_sec(follower, cfg);
+        let catchup_lag_sec = est.catchup_lag_sec(leader, cfg);
+        let eff_beta = est.effective_beta(leader, cfg);
+        let expected_remaining_move_bps = eff_beta * disloc;
+        let min_required_move_bps =
+            fs_s.spread_bps() + 2.0 * fee + cfg.latency_slip_buffer_bps + cfg.min_net_edge_bps;
         let ctx = EntryCtx {
             leader_delta_bps: leader_delta,
             vol_lead_bps: vol_lead,
@@ -940,6 +946,10 @@ fn replay_bbo_csv(
             leader_fresh: true,
             follower_fresh: true,
             empirical_ok: !cfg.require_empirical_edge || est.direction_ok(cfg, leader),
+            catchup_lag_sec,
+            exec_latency_sec,
+            expected_remaining_move_bps,
+            min_required_move_bps,
         };
         let armed_since = armed.filter(|(_, s)| *s == side).map(|(t, _)| t);
         match signal::evaluate_entry(cfg, &ctx, r.ts, armed_since) {

@@ -23,6 +23,14 @@ pub struct EntryCtx {
     pub follower_fresh: bool,
     /// empirical estimator agrees with this direction (and is warm)
     pub empirical_ok: bool,
+    /// estimated exchange-time catch-up lag `tau_hat` (seconds; 0 = unmeasured)
+    pub catchup_lag_sec: f64,
+    /// effective follower execution latency = feed_age_p50 + order_latency (seconds; 0 = off)
+    pub exec_latency_sec: f64,
+    /// expected remaining follower move after `exec_latency_sec` (bps)
+    pub expected_remaining_move_bps: f64,
+    /// minimum required move to clear round-trip costs + `min_net_edge_bps` (bps; 0 = off)
+    pub min_required_move_bps: f64,
 }
 
 /// Outcome of one entry evaluation.
@@ -79,6 +87,16 @@ pub fn evaluate_entry(
     }
     if ctx.leader_retrace_bps > cfg.max_leader_retrace_frac * ctx.leader_delta_bps {
         return EntryOutcome::Skip(SkipReason::LeaderRetrace);
+    }
+    if ctx.exec_latency_sec > 0.0 && ctx.catchup_lag_sec > 0.0 {
+        if ctx.catchup_lag_sec <= ctx.exec_latency_sec {
+            return EntryOutcome::Skip(SkipReason::LatencyTooHigh);
+        }
+        if ctx.min_required_move_bps > 0.0
+            && ctx.expected_remaining_move_bps < ctx.min_required_move_bps
+        {
+            return EntryOutcome::Skip(SkipReason::EdgeGoneAfterLatency);
+        }
     }
     if cfg.signal_persist_sec <= 0.0 {
         // No persistence requirement: fire on the first qualifying evaluation.

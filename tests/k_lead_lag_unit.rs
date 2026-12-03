@@ -318,6 +318,7 @@ fn good_ctx() -> EntryCtx {
         leader_fresh: true,
         follower_fresh: true,
         empirical_ok: true,
+        ..Default::default()
     }
 }
 
@@ -632,4 +633,93 @@ fn exchange_time_alignment_tracks_feed_age_and_neutralizes_delay_illusion() {
     assert!((est.stats.feed_age_entropy_p50_ms - 225.0).abs() < 1.0, "got {}", est.stats.feed_age_entropy_p50_ms);
     assert!((est.stats.feed_age_entropy_p90_ms - 300.0).abs() < 1.0, "got {}", est.stats.feed_age_entropy_p90_ms);
     assert!((est.stats.feed_age_hedge_p50_ms - 3.0).abs() < 1.0, "got {}", est.stats.feed_age_hedge_p50_ms);
+}
+
+#[test]
+fn latency_aware_entry_gates_and_empirical_post_latency_capture() {
+    let mut cfg = base_cfg();
+    assert_eq!(cfg.entropy_order_latency_ms, 150.0);
+    assert_eq!(cfg.hedge_order_latency_ms, 305.0);
+    cfg.signal_persist_sec = 0.0;
+
+    let base_ctx = EntryCtx {
+        leader_delta_bps: 10.0,
+        vol_lead_bps: 3.0,
+        leader_retrace_bps: 0.0,
+        follower_delta_bps: 0.0,
+        disloc_bps: 10.0,
+        leader_spread_bps: 1.0,
+        follower_spread_bps: 1.0,
+        leader_fresh: true,
+        follower_fresh: true,
+        empirical_ok: true,
+        catchup_lag_sec: 0.25,
+        exec_latency_sec: 0.375,
+        expected_remaining_move_bps: 8.0,
+        min_required_move_bps: 4.0,
+    };
+    // catch-up lag (250ms) <= exec_latency (375ms) -> LatencyTooHigh
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &base_ctx, 100.0, None),
+        EntryOutcome::Skip(SkipReason::LatencyTooHigh)
+    );
+
+    // catch-up lag (500ms) > exec_latency (375ms), but remaining move (2.0 bps) < required (4.0 bps) -> EdgeGoneAfterLatency
+    let mut gone = base_ctx;
+    gone.catchup_lag_sec = 0.50;
+    gone.expected_remaining_move_bps = 2.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &gone, 100.0, None),
+        EntryOutcome::Skip(SkipReason::EdgeGoneAfterLatency)
+    );
+
+    // catch-up lag (1.0s) > exec_latency (375ms) and remaining move (6.0 bps) >= required (4.0 bps) -> Go
+    let mut ok = base_ctx;
+    ok.catchup_lag_sec = 1.0;
+    ok.expected_remaining_move_bps = 6.0;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &ok, 100.0, None),
+        EntryOutcome::Go
+    );
+
+    // Empirical follow-through probe: follower catches up at 200ms (< exec_latency 375ms) -> post-latency beta == 0, hit == false!
+    let mut ecfg = base_cfg();
+    ecfg.grid_ms = 200;
+    ecfg.stats_window_sec = 60.0;
+    ecfg.min_grid_samples = 20;
+    ecfg.min_basis_samples = 5;
+    ecfg.empirical_horizon_sec = 2.0;
+    ecfg.min_impulse_samples = 1;
+    ecfg.entropy_order_latency_ms = 150.0;
+    ecfg.min_impulse_bps = 5.0;
+    ecfg.min_disloc_bps = 4.0;
+    let mut est = LeadLagEstimator::new();
+    let t0 = 1_700_000_000.0;
+    // Warm up 20s with HL feed age = 225ms (so exec_latency for HL follower = 225 + 150 = 375ms).
+    for k in 0..100 {
+        let t = t0 + k as f64 * 0.2;
+        let px = 100.0 + (k % 2) as f64 * 0.001;
+        est.on_book(VenueId::Hedge, BookSample::new(t + 0.003, Some(t), px * 0.99995, 50.0, px * 1.00005, 50.0), &ecfg);
+        est.on_book(VenueId::Entropy, BookSample::new(t + 0.225, Some(t), px * 0.99995, 50.0, px * 1.00005, 50.0), &ecfg);
+    }
+    est.refresh(&ecfg, t0 + 20.5);
+    assert!((est.exec_latency_sec(VenueId::Entropy, &ecfg) - 0.375).abs() < 0.01);
+
+    // Force Hedge as leader and trigger a +12 bps impulse on Hedge at t_imp = t0 + 21.0,
+    // with HL catching up 200ms later (at t_imp + 0.20, BEFORE t_imp + 0.375!).
+    est.stats.leader = Some(VenueId::Hedge);
+    let t_imp = t0 + 21.0;
+    let p0 = 100.0;
+    let p1 = 100.12;
+    est.on_book(VenueId::Hedge, BookSample::new(t_imp + 0.003, Some(t_imp), p1 * 0.99995, 50.0, p1 * 1.00005, 50.0), &ecfg);
+    // HL is still at p0 at t_imp, then ALREADY jumps to p1 at t_imp + 0.20 (< exec_latency 0.375), and stays flat through horizon!
+    est.on_book(VenueId::Entropy, BookSample::new(t_imp + 0.225, Some(t_imp), p0 * 0.99995, 50.0, p0 * 1.00005, 50.0), &ecfg);
+    for step in 1..=12 {
+        let t = t_imp + step as f64 * 0.2;
+        est.on_book(VenueId::Hedge, BookSample::new(t + 0.003, Some(t), p1 * 0.99995, 50.0, p1 * 1.00005, 50.0), &ecfg);
+        est.on_book(VenueId::Entropy, BookSample::new(t + 0.225, Some(t), p1 * 0.99995, 50.0, p1 * 1.00005, 50.0), &ecfg);
+    }
+    assert!(est.stats.impulse_samples >= 1, "expected settled probe");
+    assert!(est.stats.beta < 0.05, "catch-up at 200ms < 375ms exec_latency must yield ~0 post-latency beta, got {}", est.stats.beta);
+    assert_eq!(est.stats.hit_rate, 0.0, "catch-up before exec_latency must not count as a hit");
 }

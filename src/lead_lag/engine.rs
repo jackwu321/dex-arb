@@ -231,20 +231,21 @@ impl Engine {
         let leader_delta = raw_delta * side as f64;
 
         // Follower move over the same exchange-time window and the leader retrace from its extreme.
-        let (follower_now, follower_prev, extreme) = {
+        let (follower_sample, follower_prev, extreme) = {
             let ll = self.ll.borrow();
             (
-                ll.estimator.latest(follower).map(|s| s.px(source)),
+                ll.estimator.latest(follower),
                 ll.estimator.price_at(follower, now_imp, source),
                 ll.estimator
                     .extreme_in(leader, now_imp, leader_ts, source, side == 1),
             )
         };
-        let (Some(follower_now), Some(follower_prev)) = (follower_now, follower_prev) else {
+        let (Some(follower_sample), Some(follower_prev)) = (follower_sample, follower_prev) else {
             self.ll.borrow_mut().armed = None;
             self.ll_skiplog("entry", SkipReason::NoImpulse);
             return Ok(());
         };
+        let follower_now = follower_sample.px(source);
         if !(follower_prev > 0.0) {
             self.ll.borrow_mut().armed = None;
             return Ok(());
@@ -307,17 +308,42 @@ impl Engine {
             } else {
                 hgap
             };
+            let leader_ex_ok = match leader_sample.ex_ts {
+                Some(ex) if cfg.max_leader_ex_age_ms > 0.0 => {
+                    (now - ex) * 1000.0 <= cfg.max_leader_ex_age_ms
+                }
+                _ => true,
+            };
+            let follower_ex_ok = match follower_sample.ex_ts {
+                Some(ex) if cfg.max_follower_ex_age_ms > 0.0 => {
+                    (now - ex) * 1000.0 <= cfg.max_follower_ex_age_ms
+                }
+                _ => true,
+            };
             (
-                lb.is_fresh(staleness) && lb.data_fresh(lg, dlag),
+                lb.is_fresh(staleness) && lb.data_fresh(lg, dlag) && leader_ex_ok,
                 lb.mid()
                     .map(|m| (lb.best_ask().unwrap_or(m) - lb.best_bid().unwrap_or(m)) / m * 1e4)
                     .unwrap_or(1e9),
-                fb.is_fresh(staleness) && fb.data_fresh(fg, dlag),
+                fb.is_fresh(staleness) && fb.data_fresh(fg, dlag) && follower_ex_ok,
                 fb.mid()
                     .map(|m| (fb.best_ask().unwrap_or(m) - fb.best_bid().unwrap_or(m)) / m * 1e4)
                     .unwrap_or(1e9),
             )
         };
+        let (exec_latency_sec, catchup_lag_sec, eff_beta) = {
+            let ll = self.ll.borrow();
+            (
+                ll.estimator.exec_latency_sec(follower, &cfg),
+                ll.estimator.catchup_lag_sec(leader, &cfg),
+                ll.estimator.effective_beta(leader, &cfg),
+            )
+        };
+        let expected_remaining_move_bps = eff_beta * disloc;
+        let min_required_move_bps = follower_spread
+            + 2.0 * self.v(follower).fee_bps()
+            + cfg.latency_slip_buffer_bps
+            + cfg.min_net_edge_bps;
         let ctx = EntryCtx {
             leader_delta_bps: leader_delta,
             vol_lead_bps: vol_lead,
@@ -329,6 +355,10 @@ impl Engine {
             leader_fresh,
             follower_fresh,
             empirical_ok,
+            catchup_lag_sec,
+            exec_latency_sec,
+            expected_remaining_move_bps,
+            min_required_move_bps,
         };
         let armed = self.ll.borrow().armed;
         let armed_since = armed.filter(|(_, s)| *s == side).map(|(t, _)| t);
@@ -415,7 +445,7 @@ impl Engine {
             bids: &bids,
             entry_fee_bps: self.v(follower).fee_bps(),
             exit_fee_bps: self.v(follower).fee_bps(),
-            beta: snap.beta,
+            beta: eff_beta,
             disloc_bps: disloc,
             notional_cap,
             size_step: step,

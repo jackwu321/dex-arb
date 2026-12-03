@@ -266,6 +266,14 @@ pub struct LeadLagConf {
     pub max_follower_caught_frac: f64,
     pub min_net_edge_bps: f64,
     pub latency_slip_buffer_bps: f64,
+    /// Expected order-to-fill latency (ms) when Entropy (HL/XYZ) is the follower (Tokyo default 150ms).
+    pub entropy_order_latency_ms: f64,
+    /// Expected order-to-fill latency (ms) when Hedge (Lighter) is the follower (Tokyo default 305ms).
+    pub hedge_order_latency_ms: f64,
+    /// Max exchange-time age (ms) of the leader's latest sample (0 = off; Tokyo default 1500ms).
+    pub max_leader_ex_age_ms: f64,
+    /// Max exchange-time age (ms) of the follower's latest sample (0 = off; Tokyo default 1500ms).
+    pub max_follower_ex_age_ms: f64,
     pub entry_slippage_bps: f64,
     pub max_follower_spread_bps: f64,
     pub max_leader_spread_bps: f64,
@@ -335,6 +343,10 @@ impl Default for LeadLagConf {
             max_follower_caught_frac: 0.4,
             min_net_edge_bps: 2.0,
             latency_slip_buffer_bps: 1.0,
+            entropy_order_latency_ms: 150.0,
+            hedge_order_latency_ms: 305.0,
+            max_leader_ex_age_ms: 1500.0,
+            max_follower_ex_age_ms: 1500.0,
             entry_slippage_bps: 2.0,
             max_follower_spread_bps: 15.0,
             max_leader_spread_bps: 15.0,
@@ -368,6 +380,17 @@ impl Default for LeadLagConf {
             daily_loss_stop_usd: 50.0,
             flatten_on_shutdown: true,
         }
+    }
+}
+
+impl LeadLagConf {
+    /// Configured order-to-fill latency (seconds) when `follower` receives our order.
+    pub fn order_latency_sec(&self, follower: crate::venue::VenueId) -> f64 {
+        let ms = match follower {
+            crate::venue::VenueId::Entropy => self.entropy_order_latency_ms,
+            crate::venue::VenueId::Hedge => self.hedge_order_latency_ms,
+        };
+        ms.max(0.0) / 1000.0
     }
 }
 
@@ -1359,6 +1382,10 @@ static SCHEMA: &[(&str, &[(&str, SchemaType)])] = &[
             ("max_follower_caught_frac", F),
             ("min_net_edge_bps", F),
             ("latency_slip_buffer_bps", F),
+            ("entropy_order_latency_ms", F),
+            ("hedge_order_latency_ms", F),
+            ("max_leader_ex_age_ms", F),
+            ("max_follower_ex_age_ms", F),
             ("entry_slippage_bps", F),
             ("max_follower_spread_bps", F),
             ("max_leader_spread_bps", F),
@@ -2239,6 +2266,10 @@ pub fn lead_lag_conf(section: Option<&YamlNode>) -> Result<LeadLagConf, ConfigEr
             "max_follower_caught_frac" => c.max_follower_caught_frac = f()?,
             "min_net_edge_bps" => c.min_net_edge_bps = f()?,
             "latency_slip_buffer_bps" => c.latency_slip_buffer_bps = f()?,
+            "entropy_order_latency_ms" => c.entropy_order_latency_ms = f()?,
+            "hedge_order_latency_ms" => c.hedge_order_latency_ms = f()?,
+            "max_leader_ex_age_ms" => c.max_leader_ex_age_ms = f()?,
+            "max_follower_ex_age_ms" => c.max_follower_ex_age_ms = f()?,
             "entry_slippage_bps" => c.entry_slippage_bps = f()?,
             "max_follower_spread_bps" => c.max_follower_spread_bps = f()?,
             "max_leader_spread_bps" => c.max_leader_spread_bps = f()?,
@@ -2399,6 +2430,15 @@ pub fn lead_lag_conf(section: Option<&YamlNode>) -> Result<LeadLagConf, ConfigEr
     if !(c.min_impulse_zscore >= 0.0) {
         return Err(ConfigError(
             "lead_lag.min_impulse_zscore must be >= 0".into(),
+        ));
+    }
+    if !(c.entropy_order_latency_ms >= 0.0
+        && c.hedge_order_latency_ms >= 0.0
+        && c.max_leader_ex_age_ms >= 0.0
+        && c.max_follower_ex_age_ms >= 0.0)
+    {
+        return Err(ConfigError(
+            "lead_lag: order_latency_ms and max_*_ex_age_ms must be >= 0".into(),
         ));
     }
     if c.min_grid_samples < 1 || c.min_basis_samples < 1 || c.min_impulse_samples < 1

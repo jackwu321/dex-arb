@@ -88,7 +88,12 @@ struct Probe {
     dir: i32,
     disloc_bps: f64,
     follower: VenueId,
+    /// follower price at exchange time `t0` (used to measure true catch-up lag `tau`)
     follow0: f64,
+    /// effective execution latency (`follower feed_age_p50 + order_latency`) at probe start (seconds)
+    exec_latency_sec: f64,
+    /// follower price at exchange time `t0 + exec_latency_sec` (realistic fill reference for beta/hit)
+    follow_entry: f64,
     cost_bps: f64,
     tau: Option<f64>,
 }
@@ -256,6 +261,48 @@ impl LeadLagEstimator {
         } else {
             Some(percentile_ms(ages, 0.90))
         }
+    }
+
+    /// Effective execution latency (seconds) for an order sent to `follower`:
+    /// `measured follower feed-age p50 + configured order_latency`.
+    pub fn exec_latency_sec(&self, follower: VenueId, cfg: &LeadLagConf) -> f64 {
+        let feed_age_sec = self.feed_age_p50_ms(follower).unwrap_or(0.0) / 1000.0;
+        feed_age_sec + cfg.order_latency_sec(follower)
+    }
+
+    /// Estimated exchange-time catch-up lag (seconds) for `leader -> follower`.
+    /// Prefers empirical median `tau_lag_sec` once warm, else falls back to CCF peak lag.
+    pub fn catchup_lag_sec(&self, leader: VenueId, cfg: &LeadLagConf) -> f64 {
+        if self.stats.impulse_samples >= cfg.min_impulse_samples.max(1) as usize
+            && self.stats.tau_lag_sec > 0.0
+        {
+            return self.stats.tau_lag_sec;
+        }
+        let ccf_lag = match leader {
+            VenueId::Entropy => self.stats.lag_eh_sec,
+            VenueId::Hedge => self.stats.lag_he_sec,
+        };
+        if ccf_lag > 0.0 {
+            ccf_lag
+        } else {
+            self.stats.tau_lag_sec.max(0.0)
+        }
+    }
+
+    /// Expected remaining capture ratio after `exec_latency_sec`.
+    /// Empirical settled probes already measure capture from `t0 + exec_latency`, while the cold-start
+    /// `prior_beta` portion is discounted by the remaining fraction `(tau - exec_latency) / tau`.
+    pub fn effective_beta(&self, leader: VenueId, cfg: &LeadLagConf) -> f64 {
+        let follower = leader.other();
+        let exec_lat = self.exec_latency_sec(follower, cfg);
+        let tau = self.catchup_lag_sec(leader, cfg);
+        let base_beta = self.stats.beta.clamp(0.0, cfg.beta_cap);
+        if exec_lat <= 0.0 || tau <= 0.0 {
+            return base_beta;
+        }
+        let rem_frac = ((tau - exec_lat) / tau).clamp(0.0, 1.0);
+        let w = (self.stats.impulse_samples as f64 / cfg.min_impulse_samples.max(1) as f64).min(1.0);
+        (w * base_beta + (1.0 - w) * base_beta * rem_frac).clamp(0.0, cfg.beta_cap)
     }
 
     fn refresh_feed_age_stats(&mut self) {
@@ -426,11 +473,15 @@ impl LeadLagEstimator {
             }
             if rho_eh > peak_eh {
                 peak_eh = rho_eh;
-                lag_eh = l;
+                if rho_eh > 0.0 {
+                    lag_eh = l;
+                }
             }
             if rho_he > peak_he {
                 peak_he = rho_he;
-                lag_he = l;
+                if rho_he > 0.0 {
+                    lag_he = l;
+                }
             }
         }
         self.stats.llr_eh = (s_eh + LLR_EPS) / (s_he + LLR_EPS);
@@ -553,6 +604,8 @@ impl LeadLagEstimator {
         // and over-estimated the hit rate, notably on the higher-fee HL side).
         let cost_bps =
             fs.spread_bps() + cfg.latency_slip_buffer_bps + 2.0 * self.fee_bps(follower);
+        let exec_latency_sec = self.exec_latency_sec(follower, cfg);
+        let t_entry = t0 + exec_latency_sec;
         self.last_probe_ts = t0;
         self.probes.push_back(Probe {
             t0,
@@ -567,12 +620,21 @@ impl LeadLagEstimator {
             } else {
                 0.0
             },
+            exec_latency_sec,
+            // Realistic entry fill price at `t0 + exec_latency_sec`, anchored once follower reaches `t_entry`.
+            follow_entry: if fs.ts >= t_entry - 1e-9 {
+                self.price_at(follower, t_entry, source).unwrap_or(0.0)
+            } else {
+                0.0
+            },
             cost_bps,
             tau: None,
         });
     }
 
     /// Track and settle impulse probes on the follower's exchange timeline.
+    /// Catch-up lag `tau` is measured from `t0`, while empirical `beta` and `hit` are measured from
+    /// realistic fill time `t0 + exec_latency_sec` to `t0 + horizon`.
     /// Returns `true` when at least one new event settled (the caller refreshes the empirical stats).
     fn update_probes(&mut self, cfg: &LeadLagConf, source: PriceSource) -> bool {
         let horizon = cfg.empirical_horizon_sec;
@@ -592,14 +654,17 @@ impl LeadLagEstimator {
             };
             let t_f = f_lat.ts;
             let p_t0 = self.probes[i].t0;
-            // Wait until the follower's exchange timeline reaches `t0` to anchor `follow0`.
-            if self.probes[i].follow0 <= 0.0 {
-                if t_f < p_t0 - 1e-9 {
-                    settled_idx.push(false);
-                    continue;
-                }
+            let t_entry = p_t0 + self.probes[i].exec_latency_sec;
+            // Anchor `follow0` once follower's exchange timeline reaches `t0`.
+            if self.probes[i].follow0 <= 0.0 && t_f >= p_t0 - 1e-9 {
                 if let Some(p0) = self.price_at(p_follower, p_t0, source) {
                     self.probes[i].follow0 = p0;
+                }
+            }
+            // Anchor realistic fill price `follow_entry` once follower reaches `t0 + exec_latency_sec`.
+            if self.probes[i].follow_entry <= 0.0 && t_f >= t_entry - 1e-9 {
+                if let Some(pe) = self.price_at(p_follower, t_entry, source) {
+                    self.probes[i].follow_entry = pe;
                 }
             }
             let p = &mut self.probes[i];
@@ -608,16 +673,18 @@ impl LeadLagEstimator {
                 continue;
             }
             let fpx = f_lat.px(source);
-            let raw = p.dir as f64 * (fpx / p.follow0 - 1.0) * 1e4;
-            if p.tau.is_none() && t_f >= p.t0 && raw >= 0.5 * p.disloc_bps {
+            let raw_from_t0 = p.dir as f64 * (fpx / p.follow0 - 1.0) * 1e4;
+            if p.tau.is_none() && t_f >= p.t0 && raw_from_t0 >= 0.5 * p.disloc_bps {
                 p.tau = Some((t_f - p.t0).max(0.0));
             }
             if t_f - p.t0 >= horizon {
-                let beta = (raw / p.disloc_bps.max(1.0)).clamp(-0.5, 1.5);
+                let entry_ref = if p.follow_entry > 0.0 { p.follow_entry } else { p.follow0 };
+                let post_lat_raw = p.dir as f64 * (fpx / entry_ref - 1.0) * 1e4;
+                let beta = (post_lat_raw / p.disloc_bps.max(1.0)).clamp(-0.5, 1.5);
                 done.push(Event {
                     leader: p.leader,
                     beta,
-                    hit: raw > p.cost_bps,
+                    hit: post_lat_raw > p.cost_bps,
                     tau: p.tau.unwrap_or(horizon),
                 });
                 settled_idx.push(true);
