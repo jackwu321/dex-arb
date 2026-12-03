@@ -94,6 +94,24 @@ fn test_example_config_loads() {
 }
 
 #[test]
+fn test_lead_lag_example_config_loads() {
+    let cfg = load_config(
+        &repo().join("config-lead-lag.example.yaml"),
+        &EnvSource::None,
+        "ABC",
+        "lighter",
+    )
+    .expect("lead-lag example");
+    assert!(cfg.lead_lag.enabled);
+    assert_eq!(cfg.lead_lag.entropy_order_latency_ms, 150.0);
+    assert_eq!(cfg.lead_lag.hedge_order_latency_ms, 305.0);
+    assert_eq!(cfg.lead_lag.entropy_feed_age_prior_ms, 225.0);
+    assert_eq!(cfg.lead_lag.hedge_feed_age_prior_ms, 5.0);
+    assert_eq!(cfg.lead_lag.min_feed_age_samples, 50);
+    assert_eq!(cfg.fee_guard, config::FeeGuardMode::Auto);
+}
+
+#[test]
 fn test_minimal_defaults() {
     let cfg = load(MINIMAL, "ABC", "lighter").expect("loads");
     assert!(cfg.midline_bps == 5.0 && cfg.upper_bps == 4.0 && cfg.lower_bps == 3.0);
