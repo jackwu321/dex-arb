@@ -1,0 +1,100 @@
+# Tokyo Multi-Symbol Runbook (`ap-northeast-1`)
+
+Operational guide for calibrating bands and running 20 two-leg `entropy-arb-rs` engines from Tokyo behind the local Hyperliquid feed hub (`hl-hub`).
+
+> **Public-repo hygiene:** Keep recorded market data (`data/`), calibrated outputs (`calib/`), `.env`, and production per-symbol `config-<SYM>.yaml` files outside git. Never commit tuned per-symbol parameters or keys.
+
+## 1. Venue Connection & Rate Limits (Tokyo Facts)
+
+| Venue | Measured Tokyo RTT / Feed Age | Per-IP WebSocket Limit | Connections Used (20 LIVE engines) |
+|---|---|---|---|
+| **Hyperliquid (XYZ)** | HTTPS ~2–3 ms; WS `bbo` age p50 ~225 ms, `l2Book` p50 ~270–300 ms | **15 concurrent WS / IP** (`1008 Cannot open more than 15 connections`); 1,000 subs/socket | **≤ 2** via `hl-hub` (40 subs across 2 shards = 20 subs/socket) |
+| **Lighter (mainnet)** | HTTPS ~5–6 ms; WS book age ~3 ms | **50 concurrent WS / IP** (Standard; **255** for Premium/Builder with 1,000+ staked LIT); 1,000 subs/IP; **200 client msgs/min/IP** (`subscribe`/`auth`/`ping`) | **40** (1 `LighterBookFeed` + 1 `LighterAccountFeed` per LIVE engine; 20 in `--record-only`/shadow) |
+
+**Lighter scaling note:** 20 LIVE two-leg engines use ~40 Lighter WS connections (under the 50 Standard limit, with a small buffer for overlapping account-feed reconnects). If scaling past **~22–25 LIVE engines** on a single IP (e.g., adding 10 LIVE lead-lag engines = ~60 Lighter sockets), either upgrade to a Lighter Premium/Builder account (255 WS/IP), spread across a second IP, or add a Lighter book-feed hub.
+
+## 2. Build Binaries
+
+```bash
+cargo build --release --bin entropy-arb-rs --bin hl-hub
+install -m 0755 target/release/entropy-arb-rs /opt/bot/bin/entropy-arb-rs
+install -m 0755 target/release/hl-hub /opt/bot/bin/hl-hub
+```
+
+## 3. Calibrate Per-Symbol Bands (Two-Leg)
+
+Run the stdlib-only calibration script on recorded `minutes-L-<SYM>.csv` files. Pass `--check-growth` to query HL `/info` (`meta`, read-only) and automatically exclude symbols without `growthMode: "enabled"` (whose XYZ taker fee is ~9 bps/leg instead of 0.9 bps/leg):
+
+```bash
+python3 tools/calibrate_bands.py \
+  --minutes data/n100-minutes \
+  --out calib \
+  --dex xyz \
+  --check-growth \
+  --top-n 20
+```
+
+Outputs (git-excluded under `calib/`):
+- `calib/report.md` & `calib/report.json`: ranked table, floors, `B*`, opportunities/day, round-trips/day, expected net bps/day.
+- `calib/sweep.csv`: candidate-band sweep per symbol.
+- `calib/top20.txt`: top 20 selected symbols.
+- `calib/snippets/thresholds-<SYM>.yaml`: ready-to-merge `thresholds:` block (`upper_bps`, `lower_bps`, `band_k`, `band_window_h`, `band_min_bps`, `band_max_bps`, `midline_window_h`, `exit_min_edge_bps`).
+
+Merge each snippet into `/opt/bot/config-<SYM>.yaml`, ensuring:
+- `entropy.dex: xyz`
+- `entropy.taker_fee_bps: 0.9` (only for `growthMode: enabled` symbols)
+- `entropy.ws_url: ws://127.0.0.1:8787` (or pass `--hl-ws-url ws://127.0.0.1:8787` on the CLI; CLI overrides YAML)
+- `hedge.taker_fee_bps: 0.0` (Lighter Standard)
+
+## 4. Deploy `hl-hub` + Engine Units (systemd)
+
+```bash
+sudo cp deploy/hl-hub.service /etc/systemd/system/hl-hub.service
+sudo cp deploy/entropy-lighter@.service /etc/systemd/system/entropy-lighter@.service
+sudo systemctl daemon-reload
+
+# Start the hub first and confirm it is listening on 127.0.0.1:8787
+sudo systemctl enable --now hl-hub.service
+sudo systemctl status hl-hub.service
+
+# Enable and start the selected symbols (stagger slightly to avoid bursty Lighter subscribe messages)
+for sym in $(cat calib/top20.txt); do
+  sudo systemctl enable --now "entropy-lighter@${sym}.service"
+  sleep 1
+done
+```
+
+## 5. No-Key `--record-only` Smoke Test
+
+Before going live (or after an upgrade), verify the hub + engines without keys or orders:
+
+```bash
+mkdir -p /tmp/hl-smoke
+./target/release/hl-hub --listen 127.0.0.1:8787 --upstream-sockets 2 --status-interval-sec 15 \
+  > /tmp/hl-smoke/hub.log 2>&1 &
+HUB_PID=$!
+
+# Start one or more engines pointing at the local hub:
+./target/release/entropy-arb-rs --record-only --symbol NVDA --hedge lighter \
+  --config config-NVDA.yaml --hl-ws-url ws://127.0.0.1:8787 \
+  --log-dir /tmp/hl-smoke --live-dir /tmp/hl-smoke &
+```
+
+Confirm in `/tmp/hl-smoke/hub.log`:
+- `[HL-HUB] listening on ws://127.0.0.1:8787 -> wss://api.hyperliquid.xyz/ws (2 upstream shards)`
+- `[HL-HUB/shard-0] connected ...` and `[HL-HUB/shard-1] connected ...` (no `1008` errors)
+- `[HL-HUB] status: clients=N subs=2N shards_up=2/2 relayed=... slow_drops=0`
+
+And in each engine log:
+- `[XYZ] connected (official ws, xyz:<SYM>)`
+- `[XYZ] snapshot: <B> bids / <A> asks`
+- `[LIGHTER] snapshot: <B> bids / <A> asks`
+
+## 6. Monitoring & Troubleshooting
+
+- **Hub status line** (`/opt/bot/logs/hl-hub.log`, every 60 s):
+  - `shards_up=2/2` — both upstream shards healthy.
+  - `slow_drops=0` — if non-zero, a local engine stalled reading its WS queue (`CLIENT_QUEUE_CAP=256`) and was cleanly disconnected so it reconnects with a fresh snapshot without blocking peers.
+- **Engine restarted while hub stays up:** reconnecting engines immediately receive `subscriptionResponse` plus the hub's cached latest `l2Book`/`bbo` frame (from the live upstream connection), avoiding cold-book delays.
+- **Upstream HL disconnect:** `hl-hub` clears cached frames for the affected shard, reconnects with exponential backoff (`1s -> 30s`), and automatically re-subscribes all active symbols on that shard.
+- **Keepalive timeout churn (`1011 keepalive ping timeout`):** check `hl-hub.log` and engine logs; `hl-hub` immediately replies to both WebSocket protocol `Ping` frames and HL JSON `{"method":"ping"}` frames, eliminating local ping timeouts, while holding only 2 upstream HL sockets.

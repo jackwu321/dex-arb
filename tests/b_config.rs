@@ -295,6 +295,16 @@ fn test_rolling_band_min_bps_config_validation() {
     assert_eq!((cfg.band_min_bps, cfg.band_max_bps), (Some(10.0), 10.0));
 }
 
+#[test]
+fn test_entropy_ws_url_config_and_validation() {
+    let cfg = load_ok(MINIMAL);
+    assert_eq!(cfg.hl_ws_url, "wss://api.hyperliquid.xyz/ws");
+    let cfg = load_ok(&format!("{MINIMAL}\nentropy:\n  ws_url: ws://127.0.0.1:8787\n"));
+    assert_eq!(cfg.hl_ws_url, "ws://127.0.0.1:8787");
+    let e = config_err(&format!("{MINIMAL}\nentropy:\n  ws_url: https://api.hyperliquid.xyz/ws\n"));
+    assert_eq!(e, "'entropy.ws_url' must start with ws:// or wss://, got 'https://api.hyperliquid.xyz/ws'");
+}
+
 /// config.py:497-498: take_profit_margin_bps defaults to 1.0 and must be >= 0, checked only with take_profit_bps.
 #[test]
 fn test_take_profit_margin_config() {

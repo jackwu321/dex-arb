@@ -13,6 +13,7 @@
 //! The transport is a trait so tests can inject a fake server (Python tests monkeypatch `ws_connect`).
 
 pub mod hl;
+pub mod hl_hub;
 pub mod lighter;
 
 use async_trait::async_trait;

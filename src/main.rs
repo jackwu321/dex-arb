@@ -137,6 +137,9 @@ pub struct Cli {
     /// Accepted for CLI parity with main.py (dashboard language); ignored.
     #[arg(long)]
     pub cn: bool,
+    /// Override Hyperliquid WebSocket URL (e.g. ws://127.0.0.1:8787 for local hl-hub).
+    #[arg(long)]
+    pub hl_ws_url: Option<String>,
     /// LIVE only: check keys, signers, identities and positions, then exit (no leverage call, no order).
     #[arg(long)]
     pub preflight: bool,
@@ -353,6 +356,15 @@ pub fn run_with(cli: Cli, mode: RunMode, hooks: Hooks) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    if let Some(url) = &cli.hl_ws_url {
+        if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+            logfmt::print_stderr(&format!(
+                "config error: --hl-ws-url must start with ws:// or wss://, got {url:?}"
+            ));
+            return ExitCode::from(2);
+        }
+        cfg.hl_ws_url = url.clone();
+    }
     if mode.is_shadow() {
         if let (Some(a), Some(i)) = (&cli.hl_address, cli.lighter_account_index) {
             config::inject_read_identity(&mut cfg, a, i);

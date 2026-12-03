@@ -1217,6 +1217,7 @@ static SCHEMA: &[(&str, &[(&str, SchemaType)])] = &[
         "entropy",
         &[
             ("dex", S),
+            ("ws_url", S),
             ("taker_fee_bps", F),
             ("maker_fee_bps", F),
             ("max_position_usd", F),
@@ -1767,6 +1768,15 @@ pub fn load_config(
         .into());
     }
 
+    let hl_ws_url = get_s(&raw, "entropy", "ws_url", HL_WS_URL);
+    if !(hl_ws_url.starts_with("ws://") || hl_ws_url.starts_with("wss://")) {
+        return Err(ConfigError(format!(
+            "'entropy.ws_url' must start with ws:// or wss://, got {}",
+            crate::pyfmt::repr_str(&hl_ws_url)
+        ))
+        .into());
+    }
+
     // 11. Entropy venue
     let entropy_hl_creds = HlCreds {
         private_key: es("HL_PRIVATE_KEY"),
@@ -1986,7 +1996,7 @@ pub fn load_config(
         take_profit_margin_bps,
         hard_cap_usd: 0.0,
         hl_api_url: HL_API_URL.to_string(),
-        hl_ws_url: HL_WS_URL.to_string(),
+        hl_ws_url,
     };
     Ok(cfg)
 }

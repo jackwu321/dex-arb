@@ -14,6 +14,10 @@ path = "src/lib.rs"
 name = "entropy-arb-rs"
 path = "src/main.rs"
 
+[[bin]]
+name = "hl-hub"
+path = "src/bin/hl_hub.rs"
+
 # Every dependency is pinned to an exact version.
 [dependencies]
 # Runtime: single-threaded tokio + LocalSet only. "rt-multi-thread" is deliberately NOT enabled.
