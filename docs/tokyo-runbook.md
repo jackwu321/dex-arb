@@ -98,7 +98,7 @@ And in each engine log:
 - **Engine restarted while hub stays up:** reconnecting engines immediately receive `subscriptionResponse` plus the hub's cached latest `l2Book`/`bbo` frame (from the live upstream connection), avoiding cold-book delays.
 - **Upstream HL disconnect:** `hl-hub` clears cached frames for the affected shard, reconnects with exponential backoff (`1s -> 30s`), and automatically re-subscribes all active symbols on that shard.
 - **Keepalive timeout churn (`1011 keepalive ping timeout`):** check `hl-hub.log` and engine logs; `hl-hub` immediately replies to both WebSocket protocol `Ping` frames and HL JSON `{"method":"ping"}` frames, eliminating local ping timeouts, while holding only 2 upstream HL sockets.
-- **Startup fee guard (`[FEE-GUARD]`):** at startup, the engine checks HL `meta` (`growthMode` / `deployerFeeScale`) for builder dex symbols (`xyz` effective taker fee = `4.5 * (1 + deployerFeeScale)` bps, or `0.1x` when `growthMode == "enabled"` -> `0.9` bps vs `9.0` bps). If `entropy.taker_fee_bps` in config is below the live effective taker fee, the engine logs a WARNING and refuses all NEW OPENS in both two-leg (`fee_guard` block) and lead-lag (`fee_guard` skip) modes while still allowing reducing closes / exits. If the live lookup errors, it warns and continues.
+- **Startup fee guard (`[FEE-GUARD]`):** at startup, the engine checks HL `meta` (`growthMode` / `deployerFeeScale`) for builder dex symbols (`xyz` effective taker fee = `4.5 * (1 + deployerFeeScale)` bps, or `0.1x` when `growthMode == "enabled"` -> `0.9` bps vs `9.0` bps). Controlled by `entropy.fee_guard: auto|block|warn|off` (default `auto`: blocks NEW OPENS on `dex: xyz` when `configured < live`, warns only on other dexes such as `io` rebate configs; `block` always blocks; `warn` warns only; `off` skips the check). When blocked, both two-leg (`fee_guard` block + close-only cap) and lead-lag (`fee_guard` skip) refuse new opens while still allowing reducing closes / exits. If the live lookup errors, it warns and continues.
 
 ## 7. Lead-Lag Shadow Realism (Tokyo)
 
@@ -119,6 +119,21 @@ Recommended Tokyo shadow flags (for `lead_lag.enabled: true`):
 ```
 
 - `--sim-feed-comp` (alias `--sim-latency-feed-comp`) adds each venue's live `OrderBook::lag_sec` (`recv - ex_ts`) to its simulated order latency before walking the book (~150 + 225 = 375 ms on XYZ; ~305 + 3 = 308 ms on Lighter). Without `--sim-feed-comp`, pass `--sim-latency-entropy-ms 375 --sim-latency-hedge-ms 308` explicitly.
-- In `config-ll-<SYM>.yaml`, keep `lead_lag.entropy_order_latency_ms: 150.0`, `lead_lag.hedge_order_latency_ms: 305.0`, and `max_leader_ex_age_ms` / `max_follower_ex_age_ms: 1500.0` (so HL's normal ~300 ms p90 feed age is never misclassified as stale).
-- Check the `[LL]` status suffix (`age E 225/300ms H 3/6ms`) and skip reasons (`latency_too_high`, `edge_gone_after_latency`) to confirm exchange-time alignment and latency filtering are active.
+- In `config-ll-<SYM>.yaml`, keep `lead_lag.entropy_order_latency_ms: 150.0`, `lead_lag.hedge_order_latency_ms: 305.0`, `lead_lag.entropy_feed_age_prior_ms: 225.0`, `lead_lag.hedge_feed_age_prior_ms: 5.0`, `lead_lag.min_feed_age_samples: 50`, and `max_leader_ex_age_ms` / `max_follower_ex_age_ms: 1500.0` (so HL's normal ~300 ms p90 feed age is never misclassified as stale).
+- Check the `[LL]` status suffix (`age E 225/300ms H 3/6ms`) and skip reasons (`latency_unknown`, `latency_too_high`, `edge_gone_after_latency`) to confirm exchange-time alignment and latency filtering are active.
+
+## 8. New Flags, Binaries & Config Keys (Tokyo Calibration Changelog)
+
+| Area | Key / Flag / Binary | Default | Purpose |
+|---|---|---|---|
+| **Two-leg thresholds** | `thresholds.band_min_bps` | `None` (configured band) | Optional lower clamp for rolling band (requires `thresholds.band_k`; validated `> 0` and `<= band_max_bps`). |
+| **HL WS multiplexing** | `hl-hub` binary (`--listen`, `--upstream-url`, `--upstream-sockets`, `--status-interval-sec`, `--close-clients-on-upstream-disconnect`) | `127.0.0.1:8787`, 2 shards | Local HL WS multiplexer staying under HL's 15-connections/IP cap; replays cached latest frame on reconnect. |
+| **HL WS URL** | `entropy.ws_url` / CLI `--hl-ws-url` | `wss://api.hyperliquid.xyz/ws` | Point engines at local `hl-hub` (`ws://127.0.0.1:8787`); CLI overrides YAML. |
+| **Startup fee guard** | `entropy.fee_guard` (`auto` \| `block` \| `warn` \| `off`) | `auto` | Compares configured `taker_fee_bps` vs live HL `meta` (`growthMode`/`deployerFeeScale`); `auto` blocks new opens on `xyz` and warns on other dexes (closes/exits always allowed). |
+| **Shadow realism** | CLI `--sim-feed-comp` (alias `--sim-latency-feed-comp`) | `false` | Adds live `OrderBook::lag_sec` (`recv - ex_ts`, clamped `[0, 5s]`) to `--sim-latency-entropy-ms` / `--sim-latency-hedge-ms`. |
+| **Lead-lag latency** | `lead_lag.entropy_order_latency_ms`, `lead_lag.hedge_order_latency_ms` | `150.0` / `305.0` | Configured order-to-fill latency (ms) per follower venue. |
+| **Lead-lag feed-age priors** | `lead_lag.entropy_feed_age_prior_ms`, `lead_lag.hedge_feed_age_prior_ms`, `lead_lag.min_feed_age_samples` | `225.0` / `5.0` / `50` | Cold-start follower feed-age priors used in `exec_latency_sec` until `min_feed_age_samples` exchange-stamped frames arrive, then measured p50. |
+| **Lead-lag ex-time staleness** | `lead_lag.max_leader_ex_age_ms`, `lead_lag.max_follower_ex_age_ms` | `1500.0` / `1500.0` | Exchange-time staleness bounds (`0` = off), tolerating HL's ~300 ms p90 Tokyo feed age. |
+| **Lead-lag skip reasons** | `latency_unknown`, `latency_too_high`, `edge_gone_after_latency`, `fee_guard` | — | New entry skip reasons surfaced in logs/telemetry when lag is unmeasured (`require_empirical_edge: true`), lag `<= exec_latency`, remaining post-latency edge is insufficient, or fee guard blocks opens. |
+| **Calibration tool** | `tools/calibrate_bands.py` (`--minutes`, `--bbo-dir`, `--check-growth`, `--persist-sec`, `--hedge-latency-ms`) | `minute` mode | Stdlib-only band calibration with conservative minute-bar and tick-BBO modes; outputs to git-excluded `calib/`. |
 
