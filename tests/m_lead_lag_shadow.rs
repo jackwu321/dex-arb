@@ -700,6 +700,7 @@ fn shadow_lead_lag_shutdown_flattens_open_position_without_inner_writes() {
     let sim = SimParams {
         latency_entropy_sec: 0.0,
         latency_hedge_sec: 0.0,
+        feed_age_comp: false,
     };
     let e = ShadowVenue::wrap(inner_e, sim);
     let h = ShadowVenue::wrap(inner_h, sim);
@@ -1180,4 +1181,102 @@ fn offline_bbo_csv_replay_synthetic_detects_leader_and_plans_entry() {
     assert!(plan.qty > 0.0);
     assert!(plan.cost.net_bps >= cfg.min_net_edge_bps);
     assert!(plan.cost.book_rt_cost_bps > 0.0);
+}
+
+#[test]
+fn shadow_venue_feed_age_comp_walks_post_feed_age_book() {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!("m-ll-fcomp-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let cfg_path = dir.join("cfg.yaml");
+    write_file(&cfg_path, SHADOW_LL_YAML);
+    let cfg = config::load_config(&cfg_path, &EnvSource::None, "TKN", "lighter").expect("cfg");
+    let phase = Arc::new(AtomicU8::new(0));
+    let inner = ScriptedFakeVenue::make(VenueId::Entropy, &cfg.entropy, Arc::clone(&phase), 5.0);
+    // Initial book at 100.00 / 100.01 with measured HL feed age = 225 ms.
+    {
+        let b = inner.book();
+        let mut b = b.borrow_mut();
+        b.apply_hl(
+            &[RawLevel::new("100.00", "50")],
+            &[RawLevel::new("100.01", "50")],
+            0,
+        )
+        .unwrap();
+        b.lag_sec = 0.225;
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        // Without feed_age_comp: 50ms order latency fills BEFORE the book jumps at 150ms -> fills at 100.01.
+        let v_no_comp = ShadowVenue::wrap(
+            Rc::clone(&inner) as Rc<dyn Venue>,
+            SimParams {
+                latency_entropy_sec: 0.05,
+                latency_hedge_sec: 0.0,
+                feed_age_comp: false,
+            },
+        );
+        let book_c = inner.book();
+        let updater1 = tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            book_c
+                .borrow_mut()
+                .apply_hl(
+                    &[RawLevel::new("100.50", "50")],
+                    &[RawLevel::new("100.51", "50")],
+                    0,
+                )
+                .unwrap();
+        });
+        let r1 = v_no_comp.send_taker(true, 1.0, 101.0, false).await.unwrap();
+        updater1.await.unwrap();
+        assert_eq!(r1.avg_px, Some(100.01));
+
+        // Reset book to 100.00/100.01 with lag_sec = 0.225.
+        {
+            let b = inner.book();
+            let mut b = b.borrow_mut();
+            b.apply_hl(
+                &[RawLevel::new("100.00", "50")],
+                &[RawLevel::new("100.01", "50")],
+                0,
+            )
+            .unwrap();
+            b.lag_sec = 0.225;
+        }
+        // With feed_age_comp: 50ms + 225ms = 275ms latency walks the book AFTER the 120ms jump -> fills at 100.51!
+        let v_comp = ShadowVenue::wrap(
+            Rc::clone(&inner) as Rc<dyn Venue>,
+            SimParams {
+                latency_entropy_sec: 0.05,
+                latency_hedge_sec: 0.0,
+                feed_age_comp: true,
+            },
+        );
+        let book_c2 = inner.book();
+        let updater2 = tokio::task::spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            book_c2
+                .borrow_mut()
+                .apply_hl(
+                    &[RawLevel::new("100.50", "50")],
+                    &[RawLevel::new("100.51", "50")],
+                    0,
+                )
+                .unwrap();
+        });
+        let r2 = v_comp.send_taker(true, 1.0, 101.0, false).await.unwrap();
+        updater2.await.unwrap();
+        assert_eq!(r2.avg_px, Some(100.51));
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }

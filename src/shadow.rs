@@ -58,11 +58,16 @@ use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-/// Simulated order latency per venue (seconds; 0 = book walked immediately). CLI `--sim-latency-*-ms`.
+/// Simulated order latency per venue (seconds; 0 = book walked immediately). CLI `--sim-latency-*-ms`
+/// and `--sim-feed-comp` (which adds the venue's measured `OrderBook::lag_sec` so ShadowVenue walks
+/// the book a real order meets after feed delay + order latency).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct SimParams {
     pub latency_entropy_sec: f64,
     pub latency_hedge_sec: f64,
+    /// When true, add the venue's measured `OrderBook::lag_sec` (clamped to `[0, 5s]`) to the
+    /// configured simulated order latency before walking the book.
+    pub feed_age_comp: bool,
 }
 
 /// Walk the CURRENT opposite book up to `limit_px` and `qty` (Python `send_taker` semantics, simulated):
@@ -250,10 +255,16 @@ impl Venue for ShadowVenue {
         self.inner.px_round(px, round_up)
     }
     async fn send_taker(&self, is_buy: bool, qty: f64, limit_px: f64, reduce_only: bool) -> Result<SendResult, VenueError> {
-        let lat = match self.inner.id() {
+        let base_lat = match self.inner.id() {
             VenueId::Entropy => self.sim.latency_entropy_sec,
             VenueId::Hedge => self.sim.latency_hedge_sec,
         };
+        let feed_comp = if self.sim.feed_age_comp {
+            self.inner.book().borrow().lag_sec.clamp(0.0, 5.0)
+        } else {
+            0.0
+        };
+        let lat = base_lat + feed_comp;
         let kind = self.inner.kind();
         // venue_lighter.py:328-330: the client order index is taken when the order is SENT
         let coi = match kind {

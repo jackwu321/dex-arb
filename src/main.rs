@@ -113,6 +113,10 @@ pub struct Cli {
     /// SHADOW: simulated Lighter order latency (ms) before the book walk.
     #[arg(long, default_value_t = 0.0)]
     pub sim_latency_hedge_ms: f64,
+    /// SHADOW: add each venue's measured feed age (`OrderBook::lag_sec`) to its simulated order
+    /// latency so ShadowVenue walks the book a real order meets (Tokyo: e.g. 150ms + ~225ms HL age).
+    #[arg(long, alias = "sim-latency-feed-comp")]
+    pub sim_feed_comp: bool,
     /// SHADOW: disable the mirror task (positions/lots from live).
     #[arg(long)]
     pub no_mirror: bool,
@@ -290,6 +294,7 @@ async fn amain(cfg: config::Config, cli: Cli, mode: RunMode, paths: PathPlan, ho
         let sim = SimParams {
             latency_entropy_sec: cli.sim_latency_entropy_ms.max(0.0) / 1000.0,
             latency_hedge_sec: cli.sim_latency_hedge_ms.max(0.0) / 1000.0,
+            feed_age_comp: cli.sim_feed_comp,
         };
         (ShadowVenue::wrap(entropy, sim), ShadowVenue::wrap(hedge, sim))
     } else {

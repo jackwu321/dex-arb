@@ -98,3 +98,26 @@ And in each engine log:
 - **Engine restarted while hub stays up:** reconnecting engines immediately receive `subscriptionResponse` plus the hub's cached latest `l2Book`/`bbo` frame (from the live upstream connection), avoiding cold-book delays.
 - **Upstream HL disconnect:** `hl-hub` clears cached frames for the affected shard, reconnects with exponential backoff (`1s -> 30s`), and automatically re-subscribes all active symbols on that shard.
 - **Keepalive timeout churn (`1011 keepalive ping timeout`):** check `hl-hub.log` and engine logs; `hl-hub` immediately replies to both WebSocket protocol `Ping` frames and HL JSON `{"method":"ping"}` frames, eliminating local ping timeouts, while holding only 2 upstream HL sockets.
+
+## 7. Lead-Lag Shadow Realism (Tokyo)
+
+HL's public WebSocket `bbo` arrives ~225 ms p50 (~300 ms p90) after block time even from Tokyo, whereas Lighter arrives in ~3 ms. Earlier N100 shadow runs used `--sim-latency-entropy-ms 80 --sim-latency-hedge-ms 350` without feed-age compensation, which let simulated HL orders walk a book that was already ~225 ms old.
+
+Recommended Tokyo shadow flags (for `lead_lag.enabled: true`):
+
+```bash
+./target/release/entropy-arb-rs --shadow \
+  --symbol <SYM> --hedge lighter \
+  --config config-ll-<SYM>.yaml \
+  --hl-ws-url ws://127.0.0.1:8787 \
+  --hl-address <0x...> --lighter-account-index <IDX> \
+  --sim-latency-entropy-ms 150 \
+  --sim-latency-hedge-ms 305 \
+  --sim-feed-comp \
+  --log-dir /opt/bot-ll/logs --live-dir /opt/bot-ll
+```
+
+- `--sim-feed-comp` (alias `--sim-latency-feed-comp`) adds each venue's live `OrderBook::lag_sec` (`recv - ex_ts`) to its simulated order latency before walking the book (~150 + 225 = 375 ms on XYZ; ~305 + 3 = 308 ms on Lighter). Without `--sim-feed-comp`, pass `--sim-latency-entropy-ms 375 --sim-latency-hedge-ms 308` explicitly.
+- In `config-ll-<SYM>.yaml`, keep `lead_lag.entropy_order_latency_ms: 150.0`, `lead_lag.hedge_order_latency_ms: 305.0`, and `max_leader_ex_age_ms` / `max_follower_ex_age_ms: 1500.0` (so HL's normal ~300 ms p90 feed age is never misclassified as stale).
+- Check the `[LL]` status suffix (`age E 225/300ms H 3/6ms`) and skip reasons (`latency_too_high`, `edge_gone_after_latency`) to confirm exchange-time alignment and latency filtering are active.
+
