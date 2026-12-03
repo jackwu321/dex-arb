@@ -88,14 +88,20 @@ pub fn evaluate_entry(
     if ctx.leader_retrace_bps > cfg.max_leader_retrace_frac * ctx.leader_delta_bps {
         return EntryOutcome::Skip(SkipReason::LeaderRetrace);
     }
-    if ctx.exec_latency_sec > 0.0 && ctx.catchup_lag_sec > 0.0 {
-        if ctx.catchup_lag_sec <= ctx.exec_latency_sec {
-            return EntryOutcome::Skip(SkipReason::LatencyTooHigh);
-        }
-        if ctx.min_required_move_bps > 0.0
-            && ctx.expected_remaining_move_bps < ctx.min_required_move_bps
-        {
-            return EntryOutcome::Skip(SkipReason::EdgeGoneAfterLatency);
+    if ctx.exec_latency_sec > 0.0 {
+        if !(ctx.catchup_lag_sec > 0.0) {
+            if cfg.require_empirical_edge {
+                return EntryOutcome::Skip(SkipReason::LatencyUnknown);
+            }
+        } else {
+            if ctx.catchup_lag_sec <= ctx.exec_latency_sec {
+                return EntryOutcome::Skip(SkipReason::LatencyTooHigh);
+            }
+            if ctx.min_required_move_bps > 0.0
+                && ctx.expected_remaining_move_bps < ctx.min_required_move_bps
+            {
+                return EntryOutcome::Skip(SkipReason::EdgeGoneAfterLatency);
+            }
         }
     }
     if cfg.signal_persist_sec <= 0.0 {

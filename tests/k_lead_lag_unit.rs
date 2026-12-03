@@ -682,6 +682,24 @@ fn latency_aware_entry_gates_and_empirical_post_latency_capture() {
         EntryOutcome::Go
     );
 
+    // R1: unknown catch-up lag (0.0) fails closed with LatencyUnknown when require_empirical_edge=true,
+    // and fails open (keeps legacy behaviour) when require_empirical_edge=false.
+    let mut unknown = base_ctx;
+    unknown.catchup_lag_sec = 0.0;
+    let mut cfg_emp = cfg.clone();
+    cfg_emp.require_empirical_edge = true;
+    assert_eq!(
+        signal::evaluate_entry(&cfg_emp, &unknown, 100.0, None),
+        EntryOutcome::Skip(SkipReason::LatencyUnknown)
+    );
+    assert_eq!(SkipReason::LatencyUnknown.as_str(), "latency_unknown");
+    let mut cfg_no_emp = cfg.clone();
+    cfg_no_emp.require_empirical_edge = false;
+    assert_eq!(
+        signal::evaluate_entry(&cfg_no_emp, &unknown, 100.0, None),
+        EntryOutcome::Go
+    );
+
     // Empirical follow-through probe: follower catches up at 200ms (< exec_latency 375ms) -> post-latency beta == 0, hit == false!
     let mut ecfg = base_cfg();
     ecfg.grid_ms = 200;
