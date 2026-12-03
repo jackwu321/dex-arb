@@ -483,6 +483,13 @@ impl Engine {
             self.blocked(buy, sell, dkey, "open_pause", now, true);
             return None;
         }
+        // G11c: startup fee guard (configured taker_fee_bps < live exchange fee); closes still run
+        if !self.reduces_entropy(buy, sell) && self.st.borrow().fee_guard_block_opens {
+            self.skiplog("%s deferred: fee guard active (configured fee < live fee)", &[PyArg::from(dk)]);
+            self.st.borrow_mut().armed[di] = None;
+            self.blocked(buy, sell, dkey, "fee_guard", now, true);
+            return None;
+        }
         // G12: order size
         let mut order_usd = self.order_notional(buy, sell, now);
         if order_usd <= 0.0 {
@@ -607,8 +614,8 @@ impl Engine {
         } else {
             self.st.borrow_mut().window_logged = false;
         }
-        // G21: close_bps cap (NOT USED BY the default setup)
-        if cfg.close_bps_set && self.reduces_entropy(buy, sell) {
+        // G21: close_bps cap (NOT USED BY the default setup) + fee guard close-only cap
+        if (cfg.close_bps_set || self.st.borrow().fee_guard_block_opens) && self.reduces_entropy(buy, sell) {
             let epos = self.position(VenueId::Entropy);
             let close_cap = epos.abs() * plan.buy_limit;
             if close_cap < plan.buy_notional {

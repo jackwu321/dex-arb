@@ -77,6 +77,8 @@ struct FakeVenue {
     send_override: RefCell<Option<SendResult>>,
     /// chain position reported by `fetch_position` (startup reconcile tests)
     chain_pos: RefCell<f64>,
+    /// optional live taker fee returned by `fetch_live_taker_fee_bps`
+    live_fee: RefCell<Result<Option<f64>, VenueError>>,
 }
 
 impl FakeVenue {
@@ -94,6 +96,7 @@ impl FakeVenue {
             sends: RefCell::new(Vec::new()),
             send_override: RefCell::new(None),
             chain_pos: RefCell::new(0.0),
+            live_fee: RefCell::new(Ok(None)),
         })
     }
     fn as_venue(self: &Rc<FakeVenue>) -> Rc<dyn Venue> {
@@ -141,6 +144,9 @@ impl Venue for FakeVenue {
     }
     async fn load_market(&self) -> Result<(), VenueError> {
         Ok(())
+    }
+    async fn fetch_live_taker_fee_bps(&self) -> Result<Option<f64>, VenueError> {
+        self.live_fee.borrow().clone()
     }
     fn init_signer(&self) -> Result<(), VenueError> {
         Ok(())
@@ -687,4 +693,80 @@ fn shadow_startup_does_not_import_the_live_chain_position() {
         assert_eq!(st.v[VenueId::Hedge.idx()].position, 0.0);
     });
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn fee_guard_blocks_lead_lag_entry_but_allows_exit_and_ignores_lookup_error() {
+    let dir = tmp_dir();
+    let mut cfg = load_cfg(&dir);
+    cfg.entropy.fee_bps = 0.9;
+    cfg.lead_lag.leader_stale_exit_sec = 1_000.0;
+    cfg.staleness_sec = 1_000.0;
+    let (eng, e, h, _paths) = make_engine(&dir, cfg.clone(), RunMode::Live);
+    *e.live_fee.borrow_mut() = Ok(Some(9.0));
+
+    let tc = TestClock::new(1_000_000.0);
+    clock::set_clock(tc.clone());
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        eng.check_startup_fee_guard().await;
+        assert!(eng.st.borrow().fee_guard_block_opens);
+
+        // Seed 5s of quiet history at 100.00 (basis = 0), then apply a +10 bps leader impulse.
+        set_book(&e.book, 99.995, 100.005);
+        set_book(&h.book, 99.995, 100.005);
+        for k in 0..=5 {
+            let t = 1_000_000.0 + k as f64;
+            tc.set_wall(t);
+            eng.ll_on_book_update(VenueId::Entropy, t);
+            eng.ll_on_book_update(VenueId::Hedge, t);
+        }
+        tc.set_wall(1_000_005.5);
+        set_book(&e.book, 100.095, 100.105);
+        set_book(&h.book, 99.995, 100.005);
+        eng.ll_on_book_update(VenueId::Entropy, 1_000_005.5);
+        eng.ll_on_book_update(VenueId::Hedge, 1_000_005.5);
+
+        eng.ll_evaluate().await.expect("blocked entry");
+        assert!(eng.ll.borrow().pos.is_none(), "fee guard must block new lead-lag entry");
+        assert!(h.sends.borrow().is_empty(), "no entry order may be sent under fee guard");
+
+        // An existing open position MUST still be allowed to exit under fee guard!
+        eng.ll.borrow_mut().pos = Some(injected_pos(100.0, 1.0, 999_980.0, 0.0));
+        eng.ll_evaluate().await.expect("exit allowed under fee guard");
+        assert!(eng.ll.borrow().pos.is_none(), "open position must still exit under fee guard");
+        assert!(h.sends.borrow().last().is_some_and(|s| s.reduce_only));
+    });
+
+    // Lookup error warns only and does NOT block new entries
+    let dir2 = tmp_dir();
+    let (eng2, e2, h2, _paths2) = make_engine(&dir2, cfg, RunMode::Live);
+    *e2.live_fee.borrow_mut() = Err(VenueError::timeout());
+    local.block_on(&rt, async {
+        eng2.check_startup_fee_guard().await;
+        assert!(!eng2.st.borrow().fee_guard_block_opens);
+        set_book(&e2.book, 99.995, 100.005);
+        set_book(&h2.book, 99.995, 100.005);
+        for k in 0..=5 {
+            let t = 1_000_000.0 + k as f64;
+            tc.set_wall(t);
+            eng2.ll_on_book_update(VenueId::Entropy, t);
+            eng2.ll_on_book_update(VenueId::Hedge, t);
+        }
+        tc.set_wall(1_000_005.5);
+        set_book(&e2.book, 100.095, 100.105);
+        set_book(&h2.book, 99.995, 100.005);
+        eng2.ll_on_book_update(VenueId::Entropy, 1_000_005.5);
+        eng2.ll_on_book_update(VenueId::Hedge, 1_000_005.5);
+        eng2.ll_evaluate().await.expect("entry allowed after lookup error");
+        assert!(eng2.ll.borrow().pos.is_some(), "lookup error must not block lead-lag entry");
+    });
+
+    clock::reset_clock();
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
 }

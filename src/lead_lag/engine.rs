@@ -136,6 +136,11 @@ impl Engine {
             self.ll_skiplog("entry", SkipReason::Halted);
             return Ok(());
         }
+        if self.st.borrow().fee_guard_block_opens {
+            self.ll.borrow_mut().armed = None;
+            self.ll_skiplog("entry", SkipReason::FeeGuard);
+            return Ok(());
+        }
         if cooldown || blocked {
             // Any early skip must clear a stale arm timestamp, otherwise an old armed_since can satisfy
             // the persistence window on the next eligible tick without a continuous signal.

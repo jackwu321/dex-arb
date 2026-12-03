@@ -98,6 +98,7 @@ And in each engine log:
 - **Engine restarted while hub stays up:** reconnecting engines immediately receive `subscriptionResponse` plus the hub's cached latest `l2Book`/`bbo` frame (from the live upstream connection), avoiding cold-book delays.
 - **Upstream HL disconnect:** `hl-hub` clears cached frames for the affected shard, reconnects with exponential backoff (`1s -> 30s`), and automatically re-subscribes all active symbols on that shard.
 - **Keepalive timeout churn (`1011 keepalive ping timeout`):** check `hl-hub.log` and engine logs; `hl-hub` immediately replies to both WebSocket protocol `Ping` frames and HL JSON `{"method":"ping"}` frames, eliminating local ping timeouts, while holding only 2 upstream HL sockets.
+- **Startup fee guard (`[FEE-GUARD]`):** at startup, the engine checks HL `meta` (`growthMode` / `deployerFeeScale`) for builder dex symbols (`xyz` effective taker fee = `4.5 * (1 + deployerFeeScale)` bps, or `0.1x` when `growthMode == "enabled"` -> `0.9` bps vs `9.0` bps). If `entropy.taker_fee_bps` in config is below the live effective taker fee, the engine logs a WARNING and refuses all NEW OPENS in both two-leg (`fee_guard` block) and lead-lag (`fee_guard` skip) modes while still allowing reducing closes / exits. If the live lookup errors, it warns and continues.
 
 ## 7. Lead-Lag Shadow Realism (Tokyo)
 

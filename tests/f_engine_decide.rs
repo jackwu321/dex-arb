@@ -95,6 +95,7 @@ struct Stub {
     fee: Cell<f64>,
     cap: f64,
     entry: RefCell<Result<Option<f64>, VenueError>>,
+    live_fee: RefCell<Result<Option<f64>, VenueError>>,
 }
 
 impl Stub {
@@ -108,6 +109,7 @@ impl Stub {
             cap: 10000.0,
             // StubVenue has no `kind`: `_entry_px` raises AttributeError (caught, WARNING)
             entry: RefCell::new(Err(VenueError::new("AttributeError", "'StubVenue' object has no attribute 'kind'"))),
+            live_fee: RefCell::new(Ok(None)),
         })
     }
 }
@@ -149,6 +151,9 @@ impl Venue for Stub {
     }
     async fn load_market(&self) -> Result<(), VenueError> {
         Ok(())
+    }
+    async fn fetch_live_taker_fee_bps(&self) -> Result<Option<f64>, VenueError> {
+        self.live_fee.borrow().clone()
     }
     fn init_signer(&self) -> Result<(), VenueError> {
         Ok(())
@@ -2314,5 +2319,76 @@ fn test_lots_file_matching_the_hedge_leg_survives_a_mid_slice_restart() {
         std::fs::write(&t2.eng.paths.lots_read, "{\"side\": -1, \"lots\": [[2.0, 19.3, 2.1], [1.0, 25.0, 2.05]]}").unwrap();
         t2.eng.lots_init().await;
         assert_ne!(t2.eng.st.borrow().lots, vec![lot3(2.0, 19.3, 2.10), lot3(1.0, 25.0, 2.05)]);
+    })
+}
+
+#[test]
+fn test_startup_fee_guard_blocks_opens_allows_closes_and_handles_errors() {
+    run(|| async {
+        // 1. Live fee (9.0 bps) > configured (0.9 bps) -> block NEW OPENS, allow reducing CLOSES (capped to position)
+        let t = make_engine_with(0.0, 10.0, 10.0, 0.0, |c| {
+            c.entropy.fee_bps = 0.9;
+            c.max_order_notional = 100.0;
+            c.min_order_notional = 10.0;
+        });
+        t.e.fee.set(0.9);
+        *t.e.live_fee.borrow_mut() = Ok(Some(9.0));
+        msgs();
+        t.eng.check_startup_fee_guard().await;
+        assert!(t.eng.st.borrow().fee_guard_block_opens);
+        let log_lines = msgs();
+        assert!(
+            log_lines.iter().any(|m| m.contains("[FEE-GUARD]") && m.contains("refusing NEW OPENS")),
+            "{log_lines:?}"
+        );
+
+        // Flat position, favourable sell-Entropy edge (+50 bps) -> blocked by fee guard
+        set_book(&t.eb(), 100.50, 100.52, 50.0);
+        set_book(&t.hb(), 99.98, 100.00, 50.0);
+        assert!(t.run_scan().is_none(), "flat open must be blocked when fee_guard is active");
+
+        // Short Entropy (-0.3 base = ~$30), favourable buy-Entropy edge (Entropy ask 99.50 vs Hedge bid 100.00) ->
+        // reducing close IS allowed and capped to <= 0.3 base (cannot overshoot through zero into a new long)
+        t.set_pos(-0.3, 0.3);
+        set_book(&t.eb(), 99.48, 99.50, 50.0);
+        set_book(&t.hb(), 100.00, 100.02, 50.0);
+        let plan = t.run_scan().expect("reducing close must remain allowed under fee guard");
+        assert_eq!(plan.0, E);
+        assert_eq!(plan.1, H);
+        assert!(
+            plan.2.qty <= 0.3 + 1e-9,
+            "close must be capped to existing position (got qty={})",
+            plan.2.qty
+        );
+
+        // 2. Live fee (0.9 bps) <= configured (0.9 bps) -> fee guard inactive, opens allowed
+        let t_ok = make_engine_with(0.0, 10.0, 10.0, 0.0, |c| {
+            c.entropy.fee_bps = 0.9;
+        });
+        t_ok.e.fee.set(0.9);
+        *t_ok.e.live_fee.borrow_mut() = Ok(Some(0.9));
+        t_ok.eng.check_startup_fee_guard().await;
+        assert!(!t_ok.eng.st.borrow().fee_guard_block_opens);
+        set_book(&t_ok.eb(), 100.50, 100.52, 50.0);
+        set_book(&t_ok.hb(), 99.98, 100.00, 50.0);
+        assert!(t_ok.run_scan().is_some(), "open must be allowed when configured >= live fee");
+
+        // 3. Metadata fetch error -> warn only, do NOT block opens
+        let t_err = make_engine_with(0.0, 10.0, 10.0, 0.0, |c| {
+            c.entropy.fee_bps = 0.9;
+        });
+        t_err.e.fee.set(0.9);
+        *t_err.e.live_fee.borrow_mut() = Err(VenueError::timeout());
+        msgs();
+        t_err.eng.check_startup_fee_guard().await;
+        assert!(!t_err.eng.st.borrow().fee_guard_block_opens);
+        let err_logs = msgs();
+        assert!(
+            err_logs.iter().any(|m| m.contains("[FEE-GUARD]") && m.contains("live fee check failed")),
+            "{err_logs:?}"
+        );
+        set_book(&t_err.eb(), 100.50, 100.52, 50.0);
+        set_book(&t_err.hb(), 99.98, 100.00, 50.0);
+        assert!(t_err.run_scan().is_some(), "lookup error must warn only and allow opens");
     })
 }

@@ -115,6 +115,7 @@ impl ExitReason {
 pub enum SkipReason {
     Disabled,
     Halted,
+    FeeGuard,
     Cooldown,
     Window,
     NoLeader,
@@ -149,6 +150,7 @@ impl SkipReason {
         match self {
             SkipReason::Disabled => "disabled",
             SkipReason::Halted => "halted",
+            SkipReason::FeeGuard => "fee_guard",
             SkipReason::Cooldown => "cooldown",
             SkipReason::Window => "window",
             SkipReason::NoLeader => "no_leader",

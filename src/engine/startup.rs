@@ -70,6 +70,7 @@ impl Engine {
         if ll_enabled {
             self.ll_init().await;
         }
+        self.check_startup_fee_guard().await;
 
         if self.mode.is_shadow() {
             // DEVIATION: DESIGN §12.23 — the shadow never sends an order; its own banner instead of LIVE's.
@@ -178,6 +179,53 @@ impl Engine {
             step,
             min_notional
         );
+    }
+
+    /// Startup live fee guard (both strategies): compare each venue's configured `taker_fee_bps`
+    /// against its live effective taker fee (e.g. HL `xyz` `growthMode` / `deployerFeeScale`).
+    /// If any venue's live fee exceeds the configured fee, log a WARNING and set
+    /// `fee_guard_block_opens = true` so neither strategy opens new positions (closes/exits remain
+    /// allowed). Errors from the live metadata lookup warn only and do not block trading.
+    pub async fn check_startup_fee_guard(&self) {
+        for id in VenueId::ALL {
+            let v = Rc::clone(self.v(id));
+            let configured = v.fee_bps();
+            match v.fetch_live_taker_fee_bps().await {
+                Ok(Some(live_bps)) => {
+                    if configured + 1e-6 < live_bps {
+                        self.st.borrow_mut().fee_guard_block_opens = true;
+                        log_warning!(
+                            ENGINE,
+                            "[FEE-GUARD] %s(%s) configured taker_fee_bps=%.2f < live %.2f bps (check HL growthMode/deployerFeeScale) — refusing NEW OPENS (closes still allowed)",
+                            v.name(),
+                            v.symbol(),
+                            configured,
+                            live_bps
+                        );
+                    } else {
+                        log_info!(
+                            ENGINE,
+                            "[FEE-GUARD] %s(%s) fee check ok: configured=%.2f bps >= live=%.2f bps",
+                            v.name(),
+                            v.symbol(),
+                            configured,
+                            live_bps
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    log_warning!(
+                        ENGINE,
+                        "[FEE-GUARD] %s(%s) live fee check failed (%s) — continuing with configured=%.2f bps",
+                        v.name(),
+                        v.symbol(),
+                        e.py_repr(),
+                        configured
+                    );
+                }
+            }
+        }
     }
 
     /// Task layout (engine-1.md §5.4), creation order: venue feed tasks (entropy, hedge), recorder,

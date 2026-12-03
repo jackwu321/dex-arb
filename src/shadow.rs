@@ -227,6 +227,9 @@ impl Venue for ShadowVenue {
     async fn load_market(&self) -> Result<(), VenueError> {
         self.inner.load_market().await
     }
+    async fn fetch_live_taker_fee_bps(&self) -> Result<Option<f64>, VenueError> {
+        self.inner.fetch_live_taker_fee_bps().await
+    }
     fn init_signer(&self) -> Result<(), VenueError> {
         // never loads a key or the Go signer
         Ok(())
