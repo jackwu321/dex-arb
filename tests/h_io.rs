@@ -20,7 +20,7 @@ use entropy_arb_rs::shadow::{
 use entropy_arb_rs::sizing::Ledger;
 use entropy_arb_rs::sync::{Event, NamedTask};
 use entropy_arb_rs::telemetry::Telemetry;
-use entropy_arb_rs::venue::{MarginSnap, NotifyFn, SendResult, TerminalInfo, Venue, VenueError, VenueId, VenueKind};
+use entropy_arb_rs::venue::{Leg, MarginSnap, NotifyFn, SendResult, TerminalInfo, Venue, VenueError, VenueId, VenueKind};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -470,11 +470,13 @@ struct StubVenue {
     book: SharedBook,
     pos: Cell<f64>,
     reads: Cell<u32>,
+    /// `Some(free)` -> `fetch_margin` returns a flat snapshot with this free collateral (default None)
+    margin_free: Cell<Option<f64>>,
 }
 
 impl StubVenue {
     fn new(id: VenueId, kind: VenueKind, name: &'static str, book: SharedBook, pos: f64) -> Rc<StubVenue> {
-        Rc::new(StubVenue { id, kind, name, book, pos: Cell::new(pos), reads: Cell::new(0) })
+        Rc::new(StubVenue { id, kind, name, book, pos: Cell::new(pos), reads: Cell::new(0), margin_free: Cell::new(None) })
     }
 }
 
@@ -550,10 +552,10 @@ impl Venue for StubVenue {
         Ok(self.pos.get())
     }
     async fn fetch_margin(&self) -> Result<Option<MarginSnap>, VenueError> {
-        Ok(None)
+        Ok(self.margin_free.get().map(|free| MarginSnap { leg: Leg::flat("hl", "TKN", 0.05, 0.0), free, equity: free, ts: 1.0 }))
     }
     async fn fetch_equity(&self) -> Result<Option<(f64, Option<f64>)>, VenueError> {
-        Ok(None)
+        Ok(self.margin_free.get().map(|f| (f, Some(f))))
     }
     async fn add_isolated_margin(&self, _usd: f64) -> Result<(), VenueError> {
         panic!("add_isolated_margin forwarded in SHADOW")
@@ -589,6 +591,24 @@ async fn shadow_venue_intercepts_every_write() {
     // reads are forwarded
     assert_eq!(v.fetch_position().await.unwrap(), 0.0);
     assert_eq!(inner.reads.get(), 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shadow_virtual_equity_replaces_dummy_account_collateral() {
+    let book = shared(&[(0.99, 4.0)], &[(1.00, 5.0)]);
+    let inner = StubVenue::new(VenueId::Entropy, VenueKind::Hl, "XYZ", book, 0.0);
+    inner.margin_free.set(Some(2.0)); // the dummy 0x..01 address holds ~$2
+    let real = ShadowVenue::wrap(inner.clone(), SimParams::default());
+    assert_eq!(real.fetch_margin().await.unwrap().unwrap().free, 2.0, "unset: forwarded unchanged");
+    assert_eq!(real.fetch_equity().await.unwrap(), Some((2.0, Some(2.0))));
+    let sim = SimParams { virtual_equity_usd: Some(500.0), ..SimParams::default() };
+    let v = ShadowVenue::wrap(inner.clone(), sim);
+    let m = v.fetch_margin().await.unwrap().unwrap();
+    assert_eq!((m.free, m.equity), (500.0, 500.0));
+    assert_eq!((m.leg.side, m.leg.mmr), (0, 0.05), "the real leg (mmr) is kept");
+    assert_eq!(v.fetch_equity().await.unwrap(), Some((500.0, Some(500.0))));
+    inner.margin_free.set(None);
+    assert!(v.fetch_margin().await.unwrap().is_none(), "no snapshot (no query address) stays none");
 }
 
 #[test]

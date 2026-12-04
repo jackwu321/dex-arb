@@ -117,6 +117,10 @@ pub struct Cli {
     /// latency so ShadowVenue walks the book a real order meets (Tokyo: e.g. 150ms + ~225ms HL age).
     #[arg(long, alias = "sim-latency-feed-comp")]
     pub sim_feed_comp: bool,
+    /// SHADOW: virtual collateral (USD) per venue reported to margin sizing and the risk gate instead of
+    /// the dummy query account's real balance (env fallback `SHADOW_VIRTUAL_EQUITY_USD`). Unset = real.
+    #[arg(long)]
+    pub sim_equity_usd: Option<f64>,
     /// SHADOW: disable the mirror task (positions/lots from live).
     #[arg(long)]
     pub no_mirror: bool,
@@ -170,6 +174,25 @@ pub fn mode_from_cli(cli: &Cli) -> Result<RunMode, String> {
         }
     }
     Ok(RunMode::Shadow)
+}
+
+/// SHADOW virtual equity: `--sim-equity-usd`, else env `SHADOW_VIRTUAL_EQUITY_USD`; non-finite or
+/// non-positive values (and an unparsable env value, with a warning) mean "use the real account".
+pub fn sim_equity_usd(flag: Option<f64>) -> Option<f64> {
+    let v = match flag {
+        Some(v) => v,
+        None => match std::env::var("SHADOW_VIRTUAL_EQUITY_USD") {
+            Ok(s) if !s.trim().is_empty() => match s.trim().parse::<f64>() {
+                Ok(v) => v,
+                Err(_) => {
+                    eprintln!("[SIM] ignoring SHADOW_VIRTUAL_EQUITY_USD={s:?}: not a number");
+                    return None;
+                }
+            },
+            _ => return None,
+        },
+    };
+    (v.is_finite() && v > 0.0).then_some(v)
 }
 
 fn is_hex_address(a: &str) -> bool {
@@ -295,7 +318,11 @@ async fn amain(cfg: config::Config, cli: Cli, mode: RunMode, paths: PathPlan, ho
             latency_entropy_sec: cli.sim_latency_entropy_ms.max(0.0) / 1000.0,
             latency_hedge_sec: cli.sim_latency_hedge_ms.max(0.0) / 1000.0,
             feed_age_comp: cli.sim_feed_comp,
+            virtual_equity_usd: sim_equity_usd(cli.sim_equity_usd),
         };
+        if let Some(eq) = sim.virtual_equity_usd {
+            eprintln!("[SIM] virtual equity ${eq:.0} per venue (margin sizing / risk gate)");
+        }
         (ShadowVenue::wrap(entropy, sim), ShadowVenue::wrap(hedge, sim))
     } else {
         (entropy, hedge)

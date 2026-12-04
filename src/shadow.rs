@@ -6,7 +6,7 @@
 //!
 //! | trait method | SHADOW behaviour |
 //! |---|---|
-//! | `load_market`, `book`, metadata, `px_round`, `fetch_position`, `fetch_margin`, `fetch_equity`, `entry_px`, `warm_http` | forwarded (public reads by address / account index) |
+//! | `load_market`, `book`, metadata, `px_round`, `fetch_position`, `fetch_margin`, `fetch_equity`, `entry_px`, `warm_http` | forwarded (public reads by address / account index); with `--sim-equity-usd` the margin/equity collateral is replaced by the virtual amount |
 //! | `init_signer` | no-op, `Ok` (no key is ever read) |
 //! | `verify_identity` | no-op, `Ok` |
 //! | `set_leverage` | INFO `[SIM] %s would set leverage %dx isolated` (logger `shadow`), `Ok` |
@@ -68,6 +68,12 @@ pub struct SimParams {
     /// When true, add the venue's measured `OrderBook::lag_sec` (clamped to `[0, 5s]`) to the
     /// configured simulated order latency before walking the book.
     pub feed_age_comp: bool,
+    /// Virtual collateral (USD) per venue. When set, `fetch_margin` / `fetch_equity` report this
+    /// `free` / `equity` instead of the real (dummy) account's, so margin-based sizing and the risk gate
+    /// do not block a shadow run whose query address holds ~no funds. Position caps
+    /// (`max_position_usd`, hard limits) still bound the simulated exposure. CLI `--sim-equity-usd`
+    /// (env fallback `SHADOW_VIRTUAL_EQUITY_USD`).
+    pub virtual_equity_usd: Option<f64>,
 }
 
 /// Walk the CURRENT opposite book up to `limit_px` and `qty` (Python `send_taker` semantics, simulated):
@@ -307,10 +313,18 @@ impl Venue for ShadowVenue {
         self.inner.fetch_position().await
     }
     async fn fetch_margin(&self) -> Result<Option<MarginSnap>, VenueError> {
-        self.inner.fetch_margin().await
+        let snap = self.inner.fetch_margin().await?;
+        Ok(match (snap, self.sim.virtual_equity_usd) {
+            // keep the real snapshot's leg (mmr, liq fee); only the collateral is virtual
+            (Some(m), Some(eq)) => Some(MarginSnap { free: eq, equity: eq, ..m }),
+            (snap, _) => snap,
+        })
     }
     async fn fetch_equity(&self) -> Result<Option<(f64, Option<f64>)>, VenueError> {
-        self.inner.fetch_equity().await
+        match self.sim.virtual_equity_usd {
+            Some(eq) => Ok(Some((eq, Some(eq)))),
+            None => self.inner.fetch_equity().await,
+        }
     }
     async fn add_isolated_margin(&self, usd: f64) -> Result<(), VenueError> {
         // MONEY MOVEMENT in LIVE: never forwarded. The engine still stamps `_topup_ts` and replaces
