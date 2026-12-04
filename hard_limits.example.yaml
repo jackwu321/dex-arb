@@ -1,6 +1,6 @@
 # Hard limits the engine clamps the config to (keep this file read-only for the bot user).
 symbols:
-  TKN: {max_position_usd: 1500, max_leverage: 3}
+  TKN: {max_position_usd: 1500, max_leverage: 5} # 5x supports lead-lag sizing (e.g. 250 USD cap = 50 USDC isolated margin)
 max_order_notional_usd: 200
 min_exit_edge_bps: 0.5
 min_open_distance: 0.07

@@ -103,6 +103,12 @@ fn test_lead_lag_example_config_loads() {
     )
     .expect("lead-lag example");
     assert!(cfg.lead_lag.enabled);
+    assert_eq!(cfg.leverage, 5);
+    assert_eq!(cfg.lead_lag.min_follow_beta, 0.10);
+    assert_eq!(cfg.lead_lag.min_hit_rate, 0.15);
+    assert_eq!(cfg.lead_lag.min_net_edge_bps, 1.0);
+    assert_eq!(cfg.lead_lag.max_position_usd, 250.0);
+    assert_eq!(cfg.lead_lag.max_order_notional_usd, 150.0);
     assert_eq!(cfg.lead_lag.entropy_order_latency_ms, 150.0);
     assert_eq!(cfg.lead_lag.hedge_order_latency_ms, 305.0);
     assert_eq!(cfg.lead_lag.entropy_feed_age_prior_ms, 225.0);
