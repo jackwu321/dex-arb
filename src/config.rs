@@ -402,10 +402,10 @@ impl LeadLagConf {
         ms.max(0.0) / 1000.0
     }
 
-    /// Cold-start prior feed age (ms) used for `follower` until `min_feed_age_samples`
+    /// Cold-start prior feed age (ms) used for `venue` until `min_feed_age_samples`
     /// exchange-stamped observations have been collected.
-    pub fn feed_age_prior_ms(&self, follower: crate::venue::VenueId) -> f64 {
-        let ms = match follower {
+    pub fn feed_age_prior_ms(&self, venue: crate::venue::VenueId) -> f64 {
+        let ms = match venue {
             crate::venue::VenueId::Entropy => self.entropy_feed_age_prior_ms,
             crate::venue::VenueId::Hedge => self.hedge_feed_age_prior_ms,
         };

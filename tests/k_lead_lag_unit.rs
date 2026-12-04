@@ -700,7 +700,7 @@ fn latency_aware_entry_gates_and_empirical_post_latency_capture() {
         EntryOutcome::Go
     );
 
-    // Empirical follow-through probe: follower catches up at 200ms (< exec_latency 375ms) -> post-latency beta == 0, hit == false!
+    // Empirical follow-through probe: follower catches up at 200ms (< exec_latency 253ms) -> post-latency beta == 0, hit == false!
     let mut ecfg = base_cfg();
     ecfg.grid_ms = 200;
     ecfg.stats_window_sec = 60.0;
@@ -709,11 +709,13 @@ fn latency_aware_entry_gates_and_empirical_post_latency_capture() {
     ecfg.empirical_horizon_sec = 2.0;
     ecfg.min_impulse_samples = 1;
     ecfg.entropy_order_latency_ms = 150.0;
+    ecfg.signal_persist_sec = 0.10;
     ecfg.min_impulse_bps = 5.0;
     ecfg.min_disloc_bps = 4.0;
     let mut est = LeadLagEstimator::new();
     let t0 = 1_700_000_000.0;
-    // Warm up 20s with HL feed age = 225ms (so exec_latency for HL follower = 225 + 150 = 375ms).
+    // Warm up 20s with HL feed age = 225ms, Hedge feed age = 3ms:
+    // exchange-time exec_latency(Hedge) = 3 + 100 + 150 = 253ms; view_latency(Entropy) = 225 + 150 = 375ms.
     for k in 0..100 {
         let t = t0 + k as f64 * 0.2;
         let px = 100.0 + (k % 2) as f64 * 0.001;
@@ -721,16 +723,17 @@ fn latency_aware_entry_gates_and_empirical_post_latency_capture() {
         est.on_book(VenueId::Entropy, BookSample::new(t + 0.225, Some(t), px * 0.99995, 50.0, px * 1.00005, 50.0), &ecfg);
     }
     est.refresh(&ecfg, t0 + 20.5);
-    assert!((est.exec_latency_sec(VenueId::Entropy, &ecfg) - 0.375).abs() < 0.01);
+    assert!((est.exec_latency_sec(VenueId::Hedge, &ecfg) - 0.253).abs() < 0.01);
+    assert!((est.view_latency_sec(VenueId::Entropy, &ecfg) - 0.375).abs() < 0.01);
 
     // Force Hedge as leader and trigger a +12 bps impulse on Hedge at t_imp = t0 + 21.0,
-    // with HL catching up 200ms later (at t_imp + 0.20, BEFORE t_imp + 0.375!).
+    // with HL catching up 200ms later (at t_imp + 0.20, BEFORE t_imp + 0.253!).
     est.stats.leader = Some(VenueId::Hedge);
     let t_imp = t0 + 21.0;
     let p0 = 100.0;
     let p1 = 100.12;
     est.on_book(VenueId::Hedge, BookSample::new(t_imp + 0.003, Some(t_imp), p1 * 0.99995, 50.0, p1 * 1.00005, 50.0), &ecfg);
-    // HL is still at p0 at t_imp, then ALREADY jumps to p1 at t_imp + 0.20 (< exec_latency 0.375), and stays flat through horizon!
+    // HL is still at p0 at t_imp, then ALREADY jumps to p1 at t_imp + 0.20 (< exec_latency 0.253), and stays flat through horizon!
     est.on_book(VenueId::Entropy, BookSample::new(t_imp + 0.225, Some(t_imp), p0 * 0.99995, 50.0, p0 * 1.00005, 50.0), &ecfg);
     for step in 1..=12 {
         let t = t_imp + step as f64 * 0.2;
@@ -738,7 +741,7 @@ fn latency_aware_entry_gates_and_empirical_post_latency_capture() {
         est.on_book(VenueId::Entropy, BookSample::new(t + 0.225, Some(t), p1 * 0.99995, 50.0, p1 * 1.00005, 50.0), &ecfg);
     }
     assert!(est.stats.impulse_samples >= 1, "expected settled probe");
-    assert!(est.stats.beta < 0.05, "catch-up at 200ms < 375ms exec_latency must yield ~0 post-latency beta, got {}", est.stats.beta);
+    assert!(est.stats.beta < 0.05, "catch-up at 200ms < 253ms exec_latency must yield ~0 post-latency beta, got {}", est.stats.beta);
     assert_eq!(est.stats.hit_rate, 0.0, "catch-up before exec_latency must not count as a hit");
 }
 
@@ -750,9 +753,13 @@ fn feed_age_priors_apply_until_min_feed_age_samples_then_switch_to_measured_p50(
     assert_eq!(cfg.min_feed_age_samples, 50);
 
     let mut est = LeadLagEstimator::new();
-    // 0 samples: uses configured priors (Entropy: 225 + 150 = 375ms, Hedge: 5 + 305 = 310ms).
-    assert!((est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.375).abs() < 1e-9);
-    assert!((est.exec_latency_sec(VenueId::Hedge, &cfg) - 0.310).abs() < 1e-9);
+    // 0 samples: uses configured priors.
+    // exec_latency(leader): Entropy -> 225 + 100 + 305 = 630ms; Hedge -> 5 + 100 + 150 = 255ms.
+    // view_latency(follower): Entropy -> 225 + 150 = 375ms; Hedge -> 5 + 305 = 310ms.
+    assert!((est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.630).abs() < 1e-9);
+    assert!((est.exec_latency_sec(VenueId::Hedge, &cfg) - 0.255).abs() < 1e-9);
+    assert!((est.view_latency_sec(VenueId::Entropy, &cfg) - 0.375).abs() < 1e-9);
+    assert!((est.view_latency_sec(VenueId::Hedge, &cfg) - 0.310).abs() < 1e-9);
 
     // 49 samples (< min_feed_age_samples = 50) at 100ms on Entropy: still uses 225ms prior.
     let t0 = 1_700_000_000.0;
@@ -765,12 +772,17 @@ fn feed_age_priors_apply_until_min_feed_age_samples_then_switch_to_measured_p50(
         );
     }
     assert!(
-        (est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.375).abs() < 1e-9,
+        (est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.630).abs() < 1e-9,
         "below min_feed_age_samples must keep prior, got {}",
         est.exec_latency_sec(VenueId::Entropy, &cfg)
     );
+    assert!(
+        (est.view_latency_sec(VenueId::Entropy, &cfg) - 0.375).abs() < 1e-9,
+        "below min_feed_age_samples must keep view prior, got {}",
+        est.view_latency_sec(VenueId::Entropy, &cfg)
+    );
 
-    // 50th sample arrives at 100ms -> switches to measured p50 (100 + 150 = 250ms).
+    // 50th sample arrives at 100ms -> switches to measured p50 (exec: 100 + 100 + 305 = 505ms; view: 100 + 150 = 250ms).
     let t50 = t0 + 49.0 * 0.2;
     est.on_book(
         VenueId::Entropy,
@@ -778,12 +790,18 @@ fn feed_age_priors_apply_until_min_feed_age_samples_then_switch_to_measured_p50(
         &cfg,
     );
     assert!(
-        (est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.250).abs() < 1e-5,
+        (est.exec_latency_sec(VenueId::Entropy, &cfg) - 0.505).abs() < 1e-5,
         "at min_feed_age_samples must switch to measured p50, got {}",
         est.exec_latency_sec(VenueId::Entropy, &cfg)
     );
-    // Hedge still has 0 samples -> still uses 5ms prior (5 + 305 = 310ms).
-    assert!((est.exec_latency_sec(VenueId::Hedge, &cfg) - 0.310).abs() < 1e-9);
+    assert!(
+        (est.view_latency_sec(VenueId::Entropy, &cfg) - 0.250).abs() < 1e-5,
+        "at min_feed_age_samples must switch view latency to measured p50, got {}",
+        est.view_latency_sec(VenueId::Entropy, &cfg)
+    );
+    // Hedge still has 0 samples -> still uses 5ms prior.
+    assert!((est.exec_latency_sec(VenueId::Hedge, &cfg) - 0.255).abs() < 1e-9);
+    assert!((est.view_latency_sec(VenueId::Hedge, &cfg) - 0.310).abs() < 1e-9);
 
     // Config validation rejects negative priors and min_feed_age_samples < 1.
     for bad in [
@@ -797,4 +815,97 @@ fn feed_age_priors_apply_until_min_feed_age_samples_then_switch_to_measured_p50(
             "expected error for:\n{bad}"
         );
     }
+}
+
+#[test]
+fn m1_exchange_time_exec_latency_probe_entry_and_tau_gate() {
+    let mut cfg = base_cfg();
+    cfg.grid_ms = 200;
+    cfg.stats_window_sec = 60.0;
+    cfg.min_grid_samples = 20;
+    cfg.min_basis_samples = 5;
+    cfg.empirical_horizon_sec = 2.0;
+    cfg.min_impulse_samples = 1;
+    cfg.signal_persist_sec = 0.10;
+    cfg.entropy_order_latency_ms = 150.0;
+    cfg.min_impulse_bps = 5.0;
+    cfg.min_disloc_bps = 4.0;
+    cfg.min_impulse_zscore = 1.5;
+
+    let mut est = LeadLagEstimator::new();
+    let t0 = 1_700_000_000.0;
+    // Warm up 60 samples (>= min_feed_age_samples = 50): Entropy feed age = 300ms, Hedge feed age = 3ms.
+    for k in 0..80 {
+        let t = t0 + k as f64 * 0.25;
+        let px = 100.0 + (k % 2) as f64 * 0.001;
+        est.on_book(
+            VenueId::Hedge,
+            BookSample::new(t + 0.003, Some(t), px * 0.99995, 50.0, px * 1.00005, 50.0),
+            &cfg,
+        );
+        est.on_book(
+            VenueId::Entropy,
+            BookSample::new(t + 0.300, Some(t), px * 0.99995, 50.0, px * 1.00005, 50.0),
+            &cfg,
+        );
+    }
+    est.refresh(&cfg, t0 + 21.0);
+
+    // (a) Hedge leads: exec_latency = 3ms (Hedge feed age) + 100ms (persist) + 150ms (Entropy order) = 0.253s.
+    let exec_lat = est.exec_latency_sec(VenueId::Hedge, &cfg);
+    assert!(
+        (exec_lat - 0.253).abs() < 1e-4,
+        "expected exec_latency ≈ 0.253s, got {exec_lat}"
+    );
+    // Diagnostic view latency still reflects follower feed age + order latency = 300ms + 150ms = 0.450s.
+    assert!(
+        (est.view_latency_sec(VenueId::Entropy, &cfg) - 0.450).abs() < 1e-4,
+        "expected view_latency ≈ 0.450s, got {}",
+        est.view_latency_sec(VenueId::Entropy, &cfg)
+    );
+
+    // (b) Probe follow_entry is anchored at t0 + 0.253s:
+    // At t_imp, Hedge jumps +12 bps (100.00 -> 100.12).
+    // Entropy is 100.00 at t_imp, moves halfway to 100.06 (+6 bps) at t_imp + 0.25s (<= 0.253s),
+    // and finishes catching up to 100.12 (+12 bps) at t_imp + 0.30s (> 0.253s, < old view latency 0.450s).
+    // Thus follow_entry must be 100.06, leaving ~6 bps post-latency move -> beta ≈ 0.50 (NOT 0.0 from 0.450s).
+    est.stats.leader = Some(VenueId::Hedge);
+    let t_imp = t0 + 22.0;
+    let mk = |t: f64, age: f64, px: f64| {
+        BookSample::new(t + age, Some(t), px * 0.99995, 50.0, px * 1.00005, 50.0)
+    };
+    est.on_book(VenueId::Hedge, mk(t_imp, 0.003, 100.12), &cfg);
+    est.on_book(VenueId::Entropy, mk(t_imp, 0.300, 100.00), &cfg);
+    est.on_book(VenueId::Entropy, mk(t_imp + 0.25, 0.300, 100.06), &cfg);
+    est.on_book(VenueId::Entropy, mk(t_imp + 0.30, 0.300, 100.12), &cfg);
+    // Advance both to horizon (t_imp + 2.0s) at 100.12.
+    for step in 2..=10 {
+        let t = t_imp + step as f64 * 0.25;
+        est.on_book(VenueId::Hedge, mk(t, 0.003, 100.12), &cfg);
+        est.on_book(VenueId::Entropy, mk(t, 0.300, 100.12), &cfg);
+    }
+    assert_eq!(est.stats.impulse_samples, 1, "expected 1 settled probe");
+    assert!(
+        (est.stats.beta - 0.50).abs() < 0.03,
+        "follow_entry at t0+0.253s should yield beta ≈ 0.50, got {}",
+        est.stats.beta
+    );
+
+    // (c) With exec_latency ≈ 0.253s: tau = 0.35s does NOT trigger LatencyTooHigh, while tau = 0.20s DOES.
+    let mut ctx = good_ctx();
+    ctx.exec_latency_sec = exec_lat;
+    ctx.expected_remaining_move_bps = 6.0;
+    ctx.min_required_move_bps = 4.0;
+    ctx.catchup_lag_sec = 0.35;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &ctx, 100.2, Some(100.0)),
+        EntryOutcome::Go,
+        "tau=0.35s > exec_latency=0.253s must not trigger LatencyTooHigh"
+    );
+    ctx.catchup_lag_sec = 0.20;
+    assert_eq!(
+        signal::evaluate_entry(&cfg, &ctx, 100.2, Some(100.0)),
+        EntryOutcome::Skip(SkipReason::LatencyTooHigh),
+        "tau=0.20s <= exec_latency=0.253s must trigger LatencyTooHigh"
+    );
 }

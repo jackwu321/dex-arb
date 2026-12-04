@@ -25,7 +25,7 @@ pub struct EntryCtx {
     pub empirical_ok: bool,
     /// estimated exchange-time catch-up lag `tau_hat` (seconds; 0 = unmeasured)
     pub catchup_lag_sec: f64,
-    /// effective follower execution latency = feed_age_p50 + order_latency (seconds; 0 = off)
+    /// exchange-time execution latency = leader_feed_age_p50 + signal_persist_sec + order_latency(follower) (seconds; 0 = off)
     pub exec_latency_sec: f64,
     /// expected remaining follower move after `exec_latency_sec` (bps)
     pub expected_remaining_move_bps: f64,

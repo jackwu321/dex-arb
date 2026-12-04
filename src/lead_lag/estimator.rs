@@ -90,7 +90,7 @@ struct Probe {
     follower: VenueId,
     /// follower price at exchange time `t0` (used to measure true catch-up lag `tau`)
     follow0: f64,
-    /// effective execution latency (`follower feed_age_p50 + order_latency`) at probe start (seconds)
+    /// exchange-time execution latency (`leader feed_age_p50 + signal_persist_sec + order_latency(follower)`) at probe start (seconds)
     exec_latency_sec: f64,
     /// follower price at exchange time `t0 + exec_latency_sec` (realistic fill reference for beta/hit)
     follow_entry: f64,
@@ -263,20 +263,39 @@ impl LeadLagEstimator {
         }
     }
 
-    /// Effective execution latency (seconds) for an order sent to `follower`:
-    /// `effective follower feed-age + configured order_latency`.
-    /// Until at least `cfg.min_feed_age_samples` exchange-stamped observations exist for
-    /// `follower`, falls back to `cfg.feed_age_prior_ms(follower)` so cold-start latency is never
-    /// underestimated; once warm, uses the measured rolling p50.
-    pub fn exec_latency_sec(&self, follower: VenueId, cfg: &LeadLagConf) -> f64 {
+    /// Effective feed age (ms) for `venue`: configured prior until `min_feed_age_samples` arrive,
+    /// then measured rolling p50.
+    fn effective_feed_age_ms(&self, venue: VenueId, cfg: &LeadLagConf) -> f64 {
         let min_samples = cfg.min_feed_age_samples.max(1) as usize;
-        let feed_age_ms = if self.feed_age_ms[follower.idx()].len() >= min_samples {
-            self.feed_age_p50_ms(follower)
-                .unwrap_or_else(|| cfg.feed_age_prior_ms(follower))
+        if self.feed_age_ms[venue.idx()].len() >= min_samples {
+            self.feed_age_p50_ms(venue)
+                .unwrap_or_else(|| cfg.feed_age_prior_ms(venue))
         } else {
-            cfg.feed_age_prior_ms(follower)
-        };
-        (feed_age_ms / 1000.0) + cfg.order_latency_sec(follower)
+            cfg.feed_age_prior_ms(venue)
+        }
+    }
+
+    /// Exchange-time execution latency (seconds) when `leader` triggers an order on `follower`:
+    /// `leader feed-age p50 (or prior until min_feed_age_samples) + signal_persist_sec + order_latency(follower)`.
+    ///
+    /// Because estimator timelines are exchange-time aligned, the follower's feed age only delays our
+    /// local view of the follower (already reflected in reading `follow0`/`follow_entry` on the
+    /// follower's exchange timeline). Our IOC arrives at the follower matching engine at roughly
+    /// `t0_leader + leader_feed_age + signal_persist_sec + order_latency(follower)`.
+    pub fn exec_latency_sec(&self, leader: VenueId, cfg: &LeadLagConf) -> f64 {
+        let follower = leader.other();
+        let leader_age_ms = self.effective_feed_age_ms(leader, cfg);
+        (leader_age_ms / 1000.0)
+            + cfg.signal_persist_sec.max(0.0)
+            + cfg.order_latency_sec(follower)
+    }
+
+    /// Local-view latency diagnostic (seconds) for `follower`:
+    /// `follower feed-age p50 (or prior until min_feed_age_samples) + order_latency(follower)`.
+    /// Kept for status/logging diagnostics only; not used in exchange-time probe/entry math.
+    pub fn view_latency_sec(&self, follower: VenueId, cfg: &LeadLagConf) -> f64 {
+        let follower_age_ms = self.effective_feed_age_ms(follower, cfg);
+        (follower_age_ms / 1000.0) + cfg.order_latency_sec(follower)
     }
 
     /// Estimated exchange-time catch-up lag (seconds) for `leader -> follower`.
@@ -302,8 +321,7 @@ impl LeadLagEstimator {
     /// Empirical settled probes already measure capture from `t0 + exec_latency`, while the cold-start
     /// `prior_beta` portion is discounted by the remaining fraction `(tau - exec_latency) / tau`.
     pub fn effective_beta(&self, leader: VenueId, cfg: &LeadLagConf) -> f64 {
-        let follower = leader.other();
-        let exec_lat = self.exec_latency_sec(follower, cfg);
+        let exec_lat = self.exec_latency_sec(leader, cfg);
         let tau = self.catchup_lag_sec(leader, cfg);
         let base_beta = self.stats.beta.clamp(0.0, cfg.beta_cap);
         if exec_lat <= 0.0 || tau <= 0.0 {
@@ -613,7 +631,7 @@ impl LeadLagEstimator {
         // and over-estimated the hit rate, notably on the higher-fee HL side).
         let cost_bps =
             fs.spread_bps() + cfg.latency_slip_buffer_bps + 2.0 * self.fee_bps(follower);
-        let exec_latency_sec = self.exec_latency_sec(follower, cfg);
+        let exec_latency_sec = self.exec_latency_sec(leader, cfg);
         let t_entry = t0 + exec_latency_sec;
         self.last_probe_ts = t0;
         self.probes.push_back(Probe {

@@ -930,7 +930,7 @@ fn replay_bbo_csv(
             VenueId::Entropy => (r.entropy, r.hedge),
             VenueId::Hedge => (r.hedge, r.entropy),
         };
-        let exec_latency_sec = est.exec_latency_sec(follower, cfg);
+        let exec_latency_sec = est.exec_latency_sec(leader, cfg);
         let catchup_lag_sec = est.catchup_lag_sec(leader, cfg);
         let eff_beta = est.effective_beta(leader, cfg);
         let expected_remaining_move_bps = eff_beta * disloc;
@@ -1078,7 +1078,9 @@ fn offline_bbo_csv_replay_real_nvda_fixture() {
 #[test]
 fn offline_bbo_csv_replay_synthetic_detects_leader_and_plans_entry() {
     // Generate a 9-column CRLF CSV (exact recorder format):
-    // - 300 ticks @ 250 ms with Entropy leading Hedge by 500 ms (lag = 2) and -10 bps structural basis
+    // - 300 ticks @ 250 ms with Entropy leading Hedge by 750 ms (lag = 3, > 630 ms default Tokyo
+    //   exec_latency for Entropy->Hedge = 225ms leader prior + 100ms persist + 305ms hedge order)
+    //   and -10 bps structural basis
     // - Followed by a +14 bps jump on Entropy while Hedge holds steady for 2 ticks (persistence + entry)
     let mut x: u64 = 42;
     let mut e_px = 99.90_f64;
@@ -1097,7 +1099,7 @@ fn offline_bbo_csv_replay_synthetic_detects_leader_and_plans_entry() {
     let mut h_px = 100.0_f64;
     let mut h_series = Vec::with_capacity(300);
     for k in 0..300 {
-        let r = if k >= 2 { rets[k - 2] } else { 0.0 };
+        let r = if k >= 3 { rets[k - 3] } else { 0.0 };
         h_px *= 1.0 + r / 1e4;
         h_series.push(h_px);
     }
@@ -1157,7 +1159,7 @@ fn offline_bbo_csv_replay_synthetic_detects_leader_and_plans_entry() {
         summary.final_stats
     );
     assert!(
-        (summary.final_stats.lag_eh_sec - 0.5).abs() < 0.3,
+        (summary.final_stats.lag_eh_sec - 0.75).abs() < 0.3,
         "lag_eh_sec={}",
         summary.final_stats.lag_eh_sec
     );
@@ -1362,7 +1364,7 @@ fn replay_events_in_recv_order(
             VenueId::Entropy => est.stats.vol_entropy_bps,
             VenueId::Hedge => est.stats.vol_hedge_bps,
         };
-        let exec_latency_sec = est.exec_latency_sec(follower, cfg);
+        let exec_latency_sec = est.exec_latency_sec(leader, cfg);
         let catchup_lag_sec = est.catchup_lag_sec(leader, cfg);
         let eff_beta = est.effective_beta(leader, cfg);
         let expected_remaining_move_bps = eff_beta * disloc;
@@ -1562,7 +1564,7 @@ fn replay_2_4b_true_one_second_exchange_lag_still_trades() {
     };
 
     // Lighter leads HL by a TRUE 1.0 s (4 steps @ 250ms) in exchange time, plus 225ms HL feed delay.
-    // exec_latency on HL = 225ms + 150ms = 375ms < 1000ms catch-up lag -> must trade!
+    // Exchange-time exec_latency(Hedge) = 3ms + 0ms + 150ms = 153ms < 1000ms catch-up lag -> must trade!
     let (mut h_prices, rets) = make_random_walk_prices(360, 54321, 5.0);
     let mut e_prices = Vec::with_capacity(400);
     let mut px = 100.0;
@@ -1631,7 +1633,7 @@ fn replay_2_4c_catchup_lag_below_exec_latency_skips_with_latency_too_high() {
         min_grid_samples: 120,
         min_basis_samples: 30,
         impulse_window_sec: 1.0,
-        signal_persist_sec: 0.0,
+        signal_persist_sec: 0.15,
         min_impulse_bps: 5.0,
         min_impulse_zscore: 1.0,
         min_disloc_bps: 4.0,
@@ -1642,8 +1644,9 @@ fn replay_2_4c_catchup_lag_below_exec_latency_skips_with_latency_too_high() {
         ..Default::default()
     };
 
-    // Lighter leads HL by only 250ms (1 grid step) in exchange time, while HL exec_latency = 225 + 150 = 375ms.
-    // Because catch-up lag (250ms) <= exec_latency (375ms), every qualifying impulse must skip with LatencyTooHigh!
+    // Lighter leads HL by only 250ms (1 grid step) in exchange time, while exchange-time
+    // exec_latency(Hedge) = 3ms + 150ms (persist) + 150ms (HL order) = 303ms.
+    // Because catch-up lag (250ms) <= exec_latency (303ms), every qualifying impulse must skip with LatencyTooHigh!
     let (mut h_prices, rets) = make_random_walk_prices(360, 99991, 5.0);
     let mut e_prices = Vec::with_capacity(380);
     let mut px = 100.0;

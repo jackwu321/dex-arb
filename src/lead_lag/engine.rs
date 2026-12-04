@@ -339,7 +339,7 @@ impl Engine {
         let (exec_latency_sec, catchup_lag_sec, eff_beta) = {
             let ll = self.ll.borrow();
             (
-                ll.estimator.exec_latency_sec(follower, &cfg),
+                ll.estimator.exec_latency_sec(leader, &cfg),
                 ll.estimator.catchup_lag_sec(leader, &cfg),
                 ll.estimator.effective_beta(leader, &cfg),
             )
@@ -1191,6 +1191,7 @@ impl Engine {
 
     /// Status-line suffix (only appended while lead-lag is enabled).
     pub fn ll_status_suffix(&self) -> String {
+        let cfg = self.ll_conf();
         let ll = self.ll.borrow();
         let s = ll.estimator.stats;
         let leader = s
@@ -1203,6 +1204,19 @@ impl Engine {
                 }
             })
             .unwrap_or("-");
+        let exec_leader = s.leader.or_else(|| {
+            if s.llr_eh > s.llr_he {
+                Some(VenueId::Entropy)
+            } else if s.llr_he > s.llr_eh {
+                Some(VenueId::Hedge)
+            } else {
+                None
+            }
+        });
+        let exec_ms = match exec_leader {
+            Some(l) => format!("{:.0}ms", ll.estimator.exec_latency_sec(l, &cfg) * 1000.0),
+            None => "-".to_string(),
+        };
         let pos = match &ll.pos {
             Some(p) => format!(
                 "{} {} {:.6}@{:.6}",
@@ -1228,12 +1242,13 @@ impl Engine {
             "-".to_string()
         };
         format!(
-            " | LL leader {} llr {:.2}/{:.2} beta {:.2} hit {:.2} age E {} H {} pos {} trades {} daily ${:.2}{}",
+            " | LL leader {} llr {:.2}/{:.2} beta {:.2} hit {:.2} exec {} age E {} H {} pos {} trades {} daily ${:.2}{}",
             leader,
             s.llr_eh,
             s.llr_he,
             s.beta,
             s.hit_rate,
+            exec_ms,
             age_e,
             age_h,
             pos,
