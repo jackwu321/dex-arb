@@ -701,6 +701,7 @@ fn shadow_lead_lag_shutdown_flattens_open_position_without_inner_writes() {
         latency_entropy_sec: 0.0,
         latency_hedge_sec: 0.0,
         feed_age_comp: false,
+        virtual_equity_usd: None,
     };
     let e = ShadowVenue::wrap(inner_e, sim);
     let h = ShadowVenue::wrap(inner_h, sim);
@@ -1223,6 +1224,7 @@ fn shadow_venue_feed_age_comp_walks_post_feed_age_book() {
                 latency_entropy_sec: 0.05,
                 latency_hedge_sec: 0.0,
                 feed_age_comp: false,
+                virtual_equity_usd: None,
             },
         );
         let book_c = inner.book();
@@ -1260,6 +1262,7 @@ fn shadow_venue_feed_age_comp_walks_post_feed_age_book() {
                 latency_entropy_sec: 0.05,
                 latency_hedge_sec: 0.0,
                 feed_age_comp: true,
+                virtual_equity_usd: None,
             },
         );
         let book_c2 = inner.book();
