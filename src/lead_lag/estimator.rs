@@ -618,10 +618,21 @@ impl LeadLagEstimator {
         if mv.abs() < cfg.min_impulse_bps {
             return;
         }
+        if cfg.min_impulse_zscore > 0.0 {
+            let vol_lead = match leader {
+                VenueId::Entropy => self.stats.vol_entropy_bps,
+                VenueId::Hedge => self.stats.vol_hedge_bps,
+            };
+            let sigma = vol_lead.max(cfg.vol_floor_bps);
+            let z = mv.abs() / sigma;
+            if !(z >= cfg.min_impulse_zscore) {
+                return;
+            }
+        }
         let Some(disloc) = self.disloc_bps(leader, dir) else {
             return;
         };
-        if disloc < cfg.min_disloc_bps * 0.5 {
+        if !(disloc >= cfg.min_disloc_bps) {
             return;
         }
         let Some(fs) = self.latest(follower) else {

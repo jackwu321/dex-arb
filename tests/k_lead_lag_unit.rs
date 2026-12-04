@@ -909,3 +909,96 @@ fn m1_exchange_time_exec_latency_probe_entry_and_tau_gate() {
         "tau=0.20s <= exec_latency=0.253s must trigger LatencyTooHigh"
     );
 }
+
+#[test]
+fn m2_register_probe_enforces_full_disloc_and_zscore_gates() {
+    let mut cfg = base_cfg();
+    cfg.grid_ms = 250;
+    cfg.stats_window_sec = 60.0;
+    cfg.min_grid_samples = 20;
+    cfg.min_basis_samples = 5;
+    cfg.empirical_horizon_sec = 2.0;
+    cfg.min_impulse_samples = 1;
+    cfg.min_impulse_bps = 5.0;
+    cfg.min_disloc_bps = 4.0;
+    cfg.min_impulse_zscore = 1.5;
+    cfg.vol_floor_bps = 1.0;
+
+    let mk = |t: f64, age: f64, px: f64| {
+        BookSample::new(t + age, Some(t), px * 0.99995, 50.0, px * 1.00005, 50.0)
+    };
+
+    // Case 1: below full min_disloc_bps (disloc = 3 bps, which was >= 0.5 * 4.0 under the old rule)
+    // must NOT register a probe even when mv >= min_impulse_bps and z >= min_impulse_zscore.
+    let mut est1 = LeadLagEstimator::new();
+    let t0 = 1_700_000_000.0;
+    for k in 0..80 {
+        let t = t0 + k as f64 * 0.25;
+        let px = 100.0 + (k % 2) as f64 * 0.0005; // tiny vol (~0.1 bps)
+        est1.on_book(VenueId::Hedge, mk(t, 0.003, px), &cfg);
+        est1.on_book(VenueId::Entropy, mk(t, 0.225, px), &cfg);
+    }
+    est1.refresh(&cfg, t0 + 21.0);
+    est1.stats.leader = Some(VenueId::Hedge);
+    let t_imp = t0 + 22.0;
+    // Follower moves +3 bps, leader moves +6 bps -> disloc ≈ 3.0 bps (< 4.0), mv = 6.0 (>= 5.0), z ≈ 6.0 (>= 1.5).
+    est1.on_book(VenueId::Entropy, mk(t_imp, 0.225, 100.03), &cfg);
+    est1.on_book(VenueId::Hedge, mk(t_imp, 0.003, 100.06), &cfg);
+    for step in 1..=10 {
+        let t = t_imp + step as f64 * 0.25;
+        est1.on_book(VenueId::Hedge, mk(t, 0.003, 100.06), &cfg);
+        est1.on_book(VenueId::Entropy, mk(t, 0.225, 100.06), &cfg);
+    }
+    assert_eq!(
+        est1.stats.impulse_samples, 0,
+        "probe with disloc < min_disloc_bps must not be registered"
+    );
+
+    // Case 2: below min_impulse_zscore (mv = 6 bps, disloc = 6 bps, but background vol ≈ 6 bps -> z ≈ 1.0 < 1.5)
+    // must NOT register a probe; a subsequent +12 bps jump (z ≈ 2.0 >= 1.5) MUST register one.
+    let mut est2 = LeadLagEstimator::new();
+    let mut px = 100.0;
+    for k in 0..80 {
+        if k > 0 {
+            let r = if k % 2 == 0 { 3.0 } else { -3.0 }; // 3 bps per 250ms => ~6 bps scaled to 1s
+            px *= 1.0 + r / 1e4;
+        }
+        let t = t0 + k as f64 * 0.25;
+        est2.on_book(VenueId::Hedge, mk(t, 0.003, px), &cfg);
+        est2.on_book(VenueId::Entropy, mk(t, 0.225, px), &cfg);
+    }
+    est2.refresh(&cfg, t0 + 21.0);
+    assert!(
+        est2.stats.vol_hedge_bps > 5.0 && est2.stats.vol_hedge_bps < 7.0,
+        "expected ~6 bps leader vol, got {}",
+        est2.stats.vol_hedge_bps
+    );
+    est2.stats.leader = Some(VenueId::Hedge);
+    // Low-z impulse: +6 bps (z ≈ 1.0 < 1.5), disloc = 6 bps (>= 4.0) -> rejected.
+    let t_low_z = t0 + 22.0;
+    est2.on_book(VenueId::Hedge, mk(t_low_z, 0.003, px * 1.0006), &cfg);
+    for step in 1..=10 {
+        let t = t_low_z + step as f64 * 0.25;
+        est2.on_book(VenueId::Hedge, mk(t, 0.003, px * 1.0006), &cfg);
+        est2.on_book(VenueId::Entropy, mk(t, 0.225, px * 1.0006), &cfg);
+    }
+    assert_eq!(
+        est2.stats.impulse_samples, 0,
+        "probe with z < min_impulse_zscore must not be registered"
+    );
+
+    // Control: +15 bps jump (z > 2.0 >= 1.5, disloc ≈ 15 bps >= 4.0) -> registered and settled.
+    let p_base = px * 1.0006;
+    let t_hi_z = t_low_z + 4.0;
+    est2.on_book(VenueId::Hedge, mk(t_hi_z, 0.003, p_base * 1.0015), &cfg);
+    est2.on_book(VenueId::Entropy, mk(t_hi_z, 0.225, p_base), &cfg);
+    for step in 1..=10 {
+        let t = t_hi_z + step as f64 * 0.25;
+        est2.on_book(VenueId::Hedge, mk(t, 0.003, p_base * 1.0015), &cfg);
+        est2.on_book(VenueId::Entropy, mk(t, 0.225, p_base * 1.0015), &cfg);
+    }
+    assert_eq!(
+        est2.stats.impulse_samples, 1,
+        "probe clearing both disloc and zscore gates must register and settle"
+    );
+}
