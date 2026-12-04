@@ -333,3 +333,85 @@ pub fn append_trade(path: &Path, row: &TradeRow) {
         }
     }
 }
+
+/// One settled impulse probe row (`ll-events-<SYM>.csv`) for offline calibration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EventRow {
+    pub t0_ex: f64,
+    pub leader: String,
+    pub dir: i32,
+    pub impulse_bps: f64,
+    pub zscore: f64,
+    pub disloc_bps: f64,
+    pub follower_spread_bps: f64,
+    pub cost_bps: f64,
+    pub exec_latency_ms: f64,
+    pub tau_ms: Option<f64>,
+    /// follower move from `follow0` to `follow_entry` (bps, signed along `dir`)
+    pub raw_at_entry_bps: f64,
+    /// follower move from `follow_entry` to the horizon (bps, signed along `dir`)
+    pub post_lat_bps: f64,
+    pub beta: f64,
+    pub hit: bool,
+}
+
+pub const EVENT_HEADER: &str = "t0_ex,leader,dir,impulse_bps,zscore,disloc_bps,follower_spread_bps,\
+cost_bps,exec_latency_ms,tau_ms,raw_at_entry_bps,post_lat_bps,beta,hit";
+
+impl EventRow {
+    pub fn to_line(&self) -> String {
+        let tau = match self.tau_ms {
+            Some(ms) => format!("{ms:.1}"),
+            None => String::new(),
+        };
+        [
+            format!("{:.3}", self.t0_ex),
+            self.leader.clone(),
+            self.dir.to_string(),
+            format!("{:.3}", self.impulse_bps),
+            format!("{:.3}", self.zscore),
+            format!("{:.3}", self.disloc_bps),
+            format!("{:.3}", self.follower_spread_bps),
+            format!("{:.3}", self.cost_bps),
+            format!("{:.1}", self.exec_latency_ms),
+            tau,
+            format!("{:.3}", self.raw_at_entry_bps),
+            format!("{:.3}", self.post_lat_bps),
+            format!("{:.4}", self.beta),
+            if self.hit { "1" } else { "0" }.to_string(),
+        ]
+        .join(",")
+    }
+}
+
+/// Append one settled-probe row; writes the header once when the file does not exist yet.
+pub fn append_event(path: &Path, row: &EventRow) {
+    let new = !path.exists();
+    if new {
+        if let Some(dir) = path.parent() {
+            if !dir.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+        }
+    }
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path);
+    match f {
+        Ok(mut f) => {
+            if new {
+                let _ = writeln!(f, "{EVENT_HEADER}");
+            }
+            let _ = writeln!(f, "{}", row.to_line());
+        }
+        Err(e) => {
+            crate::log_warning!(
+                crate::logfmt::names::ENGINE,
+                "[LL] cannot write event CSV %s: %s",
+                path.display().to_string(),
+                e.to_string()
+            );
+        }
+    }
+}

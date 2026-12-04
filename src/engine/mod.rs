@@ -127,6 +127,8 @@ pub struct PathPlan {
     pub lots_read: PathBuf,
     /// lead-lag trade ledger (`ll-trades-<SYM>.csv` / shadow `ll-trades-rs-<SYM>.csv`)
     pub ll_trades_csv: PathBuf,
+    /// lead-lag settled impulse probe log (`ll-events-<SYM>.csv`)
+    pub ll_events_csv: PathBuf,
     /// lead-lag active-position state (`ll-state-<SYM>.json`)
     pub ll_state_json: PathBuf,
     pub ledger: Ledger,
@@ -189,6 +191,7 @@ impl PathPlan {
                     lots_write: lots.clone(),
                     lots_read: lots,
                     ll_trades_csv: logs_rel.join(format!("ll-trades-{sym}.csv")),
+                    ll_events_csv: logs_rel.join(format!("ll-events-{sym}.csv")),
                     ll_state_json: logs_rel.join(format!("ll-state-{sym}.json")),
                     ledger: Ledger { claim_path: ledger.clone(), read_path: ledger, read_locks: true },
                     recorder_csv: PathBuf::from(&cfg.recorder_csv),
@@ -224,6 +227,7 @@ impl PathPlan {
                     lots_write: log_dir.join(format!("lots-{sym}.json")),
                     lots_read: live_logs.join(format!("lots-{sym}.json")),
                     ll_trades_csv: log_dir.join(format!("ll-trades-rs-{sym}.csv")),
+                    ll_events_csv: log_dir.join(format!("ll-events-{sym}.csv")),
                     ll_state_json: log_dir.join(format!("ll-state-{sym}.json")),
                     ledger: Ledger {
                         claim_path: log_dir.join("margin_claims.json"),
@@ -252,6 +256,7 @@ impl PathPlan {
             self.trades_csv.clone(),
             self.lots_write.clone(),
             self.ll_trades_csv.clone(),
+            self.ll_events_csv.clone(),
             self.ll_state_json.clone(),
             self.ledger.claim_path.clone(),
             self.recorder_csv.clone(),

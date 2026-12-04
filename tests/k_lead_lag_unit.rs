@@ -5,7 +5,7 @@ use entropy_arb_rs::config::{self, EnvSource, LeadLagConf, LoadError};
 use entropy_arb_rs::lead_lag::cost::{self, CostParams};
 use entropy_arb_rs::lead_lag::estimator::{EstimatorSnapshot, LeadLagEstimator};
 use entropy_arb_rs::lead_lag::signal::{self, EntryCtx, EntryOutcome};
-use entropy_arb_rs::lead_lag::state::ActivePosition;
+use entropy_arb_rs::lead_lag::state::{self, ActivePosition, EVENT_HEADER};
 use entropy_arb_rs::lead_lag::{BookSample, ExitReason, MarkState, PriceSource, SkipReason};
 use entropy_arb_rs::venue::VenueId;
 use std::path::PathBuf;
@@ -1001,4 +1001,103 @@ fn m2_register_probe_enforces_full_disloc_and_zscore_gates() {
         est2.stats.impulse_samples, 1,
         "probe clearing both disloc and zscore gates must register and settle"
     );
+}
+
+#[test]
+fn m3_settled_probe_writes_well_formed_event_csv_row() {
+    let mut cfg = base_cfg();
+    cfg.grid_ms = 200;
+    cfg.stats_window_sec = 60.0;
+    cfg.min_grid_samples = 20;
+    cfg.min_basis_samples = 5;
+    cfg.empirical_horizon_sec = 2.0;
+    cfg.min_impulse_samples = 1;
+    cfg.signal_persist_sec = 0.10;
+    cfg.entropy_order_latency_ms = 150.0;
+    cfg.latency_slip_buffer_bps = 1.0;
+    cfg.min_impulse_bps = 5.0;
+    cfg.min_disloc_bps = 4.0;
+    cfg.min_impulse_zscore = 1.5;
+
+    let mut est = LeadLagEstimator::new();
+    est.set_fee_bps(0.9, 0.0);
+    let t0 = 1_700_000_000.0;
+    let mk = |t: f64, age: f64, px: f64| {
+        BookSample::new(t + age, Some(t), px * 0.99995, 50.0, px * 1.00005, 50.0)
+    };
+    for k in 0..80 {
+        let t = t0 + k as f64 * 0.25;
+        let px = 100.0 + (k % 2) as f64 * 0.001;
+        est.on_book(VenueId::Hedge, mk(t, 0.003, px), &cfg);
+        est.on_book(VenueId::Entropy, mk(t, 0.300, px), &cfg);
+    }
+    est.refresh(&cfg, t0 + 21.0);
+    est.stats.leader = Some(VenueId::Hedge);
+
+    let dir = tmp_dir();
+    let csv_path = dir.join("ll-events-ABC.csv");
+
+    // Probe 1: follower moves +4 bps by t0+0.25s (before exec_latency=253ms), then +12 bps at t0+0.35s (tau=350ms).
+    let t_imp = t0 + 22.0;
+    let mut settled = Vec::new();
+    settled.extend(est.on_book(VenueId::Hedge, mk(t_imp, 0.003, 100.12), &cfg));
+    settled.extend(est.on_book(VenueId::Entropy, mk(t_imp, 0.300, 100.00), &cfg));
+    settled.extend(est.on_book(VenueId::Entropy, mk(t_imp + 0.25, 0.300, 100.04), &cfg));
+    settled.extend(est.on_book(VenueId::Entropy, mk(t_imp + 0.35, 0.300, 100.12), &cfg));
+    for step in 2..=10 {
+        let t = t_imp + step as f64 * 0.25;
+        settled.extend(est.on_book(VenueId::Hedge, mk(t, 0.003, 100.12), &cfg));
+        settled.extend(est.on_book(VenueId::Entropy, mk(t, 0.300, 100.12), &cfg));
+    }
+    assert_eq!(settled.len(), 1, "expected exactly 1 settled probe");
+    state::append_event(&csv_path, &settled[0]);
+
+    // Probe 2: follower never catches up -> tau_ms must be empty, hit = 0.
+    // Stop at t_imp2 + 2.0s (step == 8) so only the probe registered at t_imp2 settles.
+    let t_imp2 = t_imp + 4.0;
+    let mut settled2 = Vec::new();
+    settled2.extend(est.on_book(VenueId::Hedge, mk(t_imp2, 0.003, 100.24), &cfg));
+    settled2.extend(est.on_book(VenueId::Entropy, mk(t_imp2, 0.300, 100.12), &cfg));
+    for step in 1..=8 {
+        let t = t_imp2 + step as f64 * 0.25;
+        settled2.extend(est.on_book(VenueId::Hedge, mk(t, 0.003, 100.24), &cfg));
+        settled2.extend(est.on_book(VenueId::Entropy, mk(t, 0.300, 100.12), &cfg));
+    }
+    assert_eq!(settled2.len(), 1, "expected second settled probe");
+    state::append_event(&csv_path, &settled2[0]);
+
+    let text = std::fs::read_to_string(&csv_path).expect("ll-events csv");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "header + 2 rows; got:\n{text}");
+    assert_eq!(
+        lines[0],
+        "t0_ex,leader,dir,impulse_bps,zscore,disloc_bps,follower_spread_bps,cost_bps,exec_latency_ms,tau_ms,raw_at_entry_bps,post_lat_bps,beta,hit"
+    );
+    assert_eq!(lines[0], EVENT_HEADER);
+
+    let c1: Vec<&str> = lines[1].split(',').collect();
+    assert_eq!(c1.len(), 14, "row1: {c1:?}");
+    let f1 = |i: usize| c1[i].parse::<f64>().expect("float");
+    assert!((f1(0) - t_imp).abs() < 1e-3);
+    assert_eq!(c1[1], "hedge");
+    assert_eq!(c1[2], "1");
+    assert!((f1(3) - 12.0).abs() < 0.2, "impulse_bps {}", c1[3]);
+    assert!(f1(4) >= 1.5, "zscore {}", c1[4]);
+    assert!((f1(5) - 12.0).abs() < 0.2, "disloc_bps {}", c1[5]);
+    assert!((f1(6) - 1.0).abs() < 0.05, "follower_spread_bps {}", c1[6]);
+    // cost = 1.0 spread + 1.0 latency_slip_buffer + 2 * 0.9 fee = 3.8 bps
+    assert!((f1(7) - 3.8).abs() < 0.05, "cost_bps {}", c1[7]);
+    assert!((f1(8) - 253.0).abs() < 1.0, "exec_latency_ms {}", c1[8]);
+    assert!((f1(9) - 350.0).abs() < 1.0, "tau_ms {}", c1[9]);
+    assert!((f1(10) - 4.0).abs() < 0.1, "raw_at_entry_bps {}", c1[10]);
+    assert!((f1(11) - 8.0).abs() < 0.1, "post_lat_bps {}", c1[11]);
+    assert!((f1(12) - (8.0 / 12.0)).abs() < 0.03, "beta {}", c1[12]);
+    assert_eq!(c1[13], "1", "post_lat 8 bps > cost 3.8 bps must be hit=1");
+
+    let c2: Vec<&str> = lines[2].split(',').collect();
+    assert_eq!(c2.len(), 14, "row2: {c2:?}");
+    assert_eq!(c2[9], "", "tau_ms must be empty when follower never caught up");
+    assert_eq!(c2[13], "0", "no follow-through must be hit=0");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

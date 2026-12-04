@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use crate::config::LeadLagConf;
 use crate::venue::VenueId;
 
+use super::state::EventRow;
 use super::{BookSample, LeaderMode, PriceSource};
 
 /// Hard cap on stored samples per venue (memory guard; window pruning is the usual bound).
@@ -86,8 +87,11 @@ struct Probe {
     /// which venue is being treated as the leader for this probe
     leader: VenueId,
     dir: i32,
+    impulse_bps: f64,
+    zscore: f64,
     disloc_bps: f64,
     follower: VenueId,
+    follower_spread_bps: f64,
     /// follower price at exchange time `t0` (used to measure true catch-up lag `tau`)
     follow0: f64,
     /// exchange-time execution latency (`leader feed_age_p50 + signal_persist_sec + order_latency(follower)`) at probe start (seconds)
@@ -208,8 +212,8 @@ impl LeadLagEstimator {
     ///
     /// Samples are aligned on exchange time (`sample.ts = sample.ex_ts.unwrap_or(sample.recv_ts)`).
     /// When `sample.ex_ts` is present, `(recv_ts - ex_ts) * 1000` is recorded into the rolling
-    /// per-venue feed-age window.
-    pub fn on_book(&mut self, venue: VenueId, sample: BookSample, cfg: &LeadLagConf) {
+    /// per-venue feed-age window. Returns any impulse probes that settled on this update.
+    pub fn on_book(&mut self, venue: VenueId, sample: BookSample, cfg: &LeadLagConf) -> Vec<EventRow> {
         let source = PriceSource::parse(&cfg.price_source);
         if let Some(age_sec) = sample.feed_age_sec() {
             let ages = &mut self.feed_age_ms[venue.idx()];
@@ -223,7 +227,7 @@ impl LeadLagEstimator {
             let q = self.samples_mut(venue);
             // Keep each venue's alignment timeline non-decreasing (protects grid/price_at invariants).
             if q.back().is_some_and(|last| sample.ts < last.ts) {
-                return;
+                return Vec::new();
             }
             q.push_back(sample);
             let horizon = cfg.stats_window_sec.max(cfg.basis_window_sec) + 10.0;
@@ -236,11 +240,12 @@ impl LeadLagEstimator {
             self.refresh(cfg, sample.recv_ts);
         }
         let settled = self.update_probes(cfg, source);
-        if settled {
+        if !settled.is_empty() {
             // Do not wait for the next periodic refresh: a settled event can flip the empirical gates.
             self.refresh_empirical(cfg);
         }
         self.register_probe(cfg, source);
+        settled
     }
 
     /// Rolling feed age p50 (ms) for `venue`, if at least one exchange-stamped frame has arrived.
@@ -615,19 +620,22 @@ impl LeadLagEstimator {
         } else {
             return;
         };
-        if mv.abs() < cfg.min_impulse_bps {
+        let impulse_bps = mv.abs();
+        if impulse_bps < cfg.min_impulse_bps {
             return;
         }
-        if cfg.min_impulse_zscore > 0.0 {
-            let vol_lead = match leader {
-                VenueId::Entropy => self.stats.vol_entropy_bps,
-                VenueId::Hedge => self.stats.vol_hedge_bps,
-            };
-            let sigma = vol_lead.max(cfg.vol_floor_bps);
-            let z = mv.abs() / sigma;
-            if !(z >= cfg.min_impulse_zscore) {
-                return;
-            }
+        let vol_lead = match leader {
+            VenueId::Entropy => self.stats.vol_entropy_bps,
+            VenueId::Hedge => self.stats.vol_hedge_bps,
+        };
+        let sigma = vol_lead.max(cfg.vol_floor_bps);
+        let zscore = if sigma > 0.0 {
+            impulse_bps / sigma
+        } else {
+            0.0
+        };
+        if cfg.min_impulse_zscore > 0.0 && !(zscore >= cfg.min_impulse_zscore) {
+            return;
         }
         let Some(disloc) = self.disloc_bps(leader, dir) else {
             return;
@@ -638,10 +646,11 @@ impl LeadLagEstimator {
         let Some(fs) = self.latest(follower) else {
             return;
         };
+        let follower_spread_bps = fs.spread_bps();
         // Round trip on the follower: one spread cross + BOTH taker fees (the old model omitted the fees
         // and over-estimated the hit rate, notably on the higher-fee HL side).
         let cost_bps =
-            fs.spread_bps() + cfg.latency_slip_buffer_bps + 2.0 * self.fee_bps(follower);
+            follower_spread_bps + cfg.latency_slip_buffer_bps + 2.0 * self.fee_bps(follower);
         let exec_latency_sec = self.exec_latency_sec(leader, cfg);
         let t_entry = t0 + exec_latency_sec;
         self.last_probe_ts = t0;
@@ -649,8 +658,11 @@ impl LeadLagEstimator {
             t0,
             leader,
             dir,
-            disloc_bps: disloc.max(1.0),
+            impulse_bps,
+            zscore,
+            disloc_bps: disloc,
             follower,
+            follower_spread_bps,
             // If follower's exchange time already reached `t0`, snapshot at `t0`; otherwise settle
             // `follow0` once follower's exchange timeline reaches `t0` in `update_probes`.
             follow0: if fs.ts >= t0 - 1e-9 {
@@ -673,12 +685,13 @@ impl LeadLagEstimator {
     /// Track and settle impulse probes on the follower's exchange timeline.
     /// Catch-up lag `tau` is measured from `t0`, while empirical `beta` and `hit` are measured from
     /// realistic fill time `t0 + exec_latency_sec` to `t0 + horizon`.
-    /// Returns `true` when at least one new event settled (the caller refreshes the empirical stats).
-    fn update_probes(&mut self, cfg: &LeadLagConf, source: PriceSource) -> bool {
+    /// Returns the CSV event rows for probes that settled on this update.
+    fn update_probes(&mut self, cfg: &LeadLagConf, source: PriceSource) -> Vec<EventRow> {
         let horizon = cfg.empirical_horizon_sec;
         let lat_e = self.latest(VenueId::Entropy);
         let lat_h = self.latest(VenueId::Hedge);
         let mut done: Vec<Event> = Vec::new();
+        let mut rows: Vec<EventRow> = Vec::new();
         let mut settled_idx: Vec<bool> = Vec::with_capacity(self.probes.len());
         for i in 0..self.probes.len() {
             let p_follower = self.probes[i].follower;
@@ -712,18 +725,36 @@ impl LeadLagEstimator {
             }
             let fpx = f_lat.px(source);
             let raw_from_t0 = p.dir as f64 * (fpx / p.follow0 - 1.0) * 1e4;
-            if p.tau.is_none() && t_f >= p.t0 && raw_from_t0 >= 0.5 * p.disloc_bps {
+            if p.tau.is_none() && t_f >= p.t0 && raw_from_t0 >= 0.5 * p.disloc_bps.max(1.0) {
                 p.tau = Some((t_f - p.t0).max(0.0));
             }
             if t_f - p.t0 >= horizon {
                 let entry_ref = if p.follow_entry > 0.0 { p.follow_entry } else { p.follow0 };
+                let raw_at_entry_bps = p.dir as f64 * (entry_ref / p.follow0 - 1.0) * 1e4;
                 let post_lat_raw = p.dir as f64 * (fpx / entry_ref - 1.0) * 1e4;
                 let beta = (post_lat_raw / p.disloc_bps.max(1.0)).clamp(-0.5, 1.5);
+                let hit = post_lat_raw > p.cost_bps;
                 done.push(Event {
                     leader: p.leader,
                     beta,
-                    hit: post_lat_raw > p.cost_bps,
+                    hit,
                     tau: p.tau.unwrap_or(horizon),
+                });
+                rows.push(EventRow {
+                    t0_ex: p.t0,
+                    leader: p.leader.key().to_string(),
+                    dir: p.dir,
+                    impulse_bps: p.impulse_bps,
+                    zscore: p.zscore,
+                    disloc_bps: p.disloc_bps,
+                    follower_spread_bps: p.follower_spread_bps,
+                    cost_bps: p.cost_bps,
+                    exec_latency_ms: p.exec_latency_sec * 1000.0,
+                    tau_ms: p.tau.map(|t| t * 1000.0),
+                    raw_at_entry_bps,
+                    post_lat_bps: post_lat_raw,
+                    beta,
+                    hit,
                 });
                 settled_idx.push(true);
             } else {
@@ -736,14 +767,13 @@ impl LeadLagEstimator {
             k += 1;
             keep
         });
-        let settled = !done.is_empty();
         for e in done {
             self.events.push_back(e);
             while self.events.len() > cfg.empirical_max_events.max(1) as usize {
                 self.events.pop_front();
             }
         }
-        settled
+        rows
     }
 
     /// `true` when the statistical window and the basis window are warm.

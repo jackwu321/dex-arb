@@ -619,6 +619,7 @@ fn plan(log_dir: &Path, live_dir: &Path) -> PathPlan {
         lots_write: log_dir.join("lots-TKN.json"),
         lots_read: live_dir.join("logs/lots-TKN.json"),
         ll_trades_csv: log_dir.join("ll-trades-rs-TKN.csv"),
+        ll_events_csv: log_dir.join("ll-events-TKN.csv"),
         ll_state_json: log_dir.join("ll-state-TKN.json"),
         ledger: Ledger { claim_path: log_dir.join("margin_claims.json"), read_path: live_dir.join("logs/margin_claims.json"), read_locks: false },
         recorder_csv: log_dir.join("minutes-L-TKN.csv"),

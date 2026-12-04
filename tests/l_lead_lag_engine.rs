@@ -10,7 +10,7 @@ use entropy_arb_rs::book::{OrderBook, RawLevel, SharedBook};
 use entropy_arb_rs::clock::{self, TestClock};
 use entropy_arb_rs::config::{self, ConfVenueKind, Config, EnvSource, VenueConf};
 use entropy_arb_rs::engine::{Engine, PathPlan, RunMode};
-use entropy_arb_rs::lead_lag::state::{ActivePosition, TRADE_HEADER};
+use entropy_arb_rs::lead_lag::state::{ActivePosition, EVENT_HEADER, TRADE_HEADER};
 use entropy_arb_rs::shadow::simulate_ioc;
 use entropy_arb_rs::sync::{Event, NamedTask};
 use entropy_arb_rs::venue::{
@@ -770,4 +770,55 @@ fn fee_guard_blocks_lead_lag_entry_but_allows_exit_and_ignores_lookup_error() {
     clock::reset_clock();
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn engine_writes_ll_events_csv_under_log_dir_on_settled_probe() {
+    let dir = tmp_dir();
+    let mut cfg = load_cfg(&dir);
+    cfg.lead_lag.empirical_horizon_sec = 2.0;
+    cfg.lead_lag.min_grid_samples = 10;
+    cfg.lead_lag.min_basis_samples = 5;
+    cfg.lead_lag.grid_ms = 250;
+    let (eng, e, h, paths) = make_engine(&dir, cfg, RunMode::Shadow);
+    assert!(
+        paths.ll_events_csv.starts_with(dir.join("logs")),
+        "shadow ll_events_csv must be under --log-dir: {}",
+        paths.ll_events_csv.display()
+    );
+    let tc = TestClock::new(1_000_000.0);
+    clock::set_clock(tc.clone());
+    let t0 = 1_000_000.0;
+    // Warm up estimator via ll_on_book_stamp.
+    set_book(&e.book, 99.995, 100.005);
+    set_book(&h.book, 99.995, 100.005);
+    for k in 0..40 {
+        let t = t0 + k as f64 * 0.25;
+        tc.set_wall(t);
+        let ex_ms = (t * 1000.0) as i64;
+        eng.ll_on_book_stamp(VenueId::Entropy, t, Some(ex_ms));
+        eng.ll_on_book_stamp(VenueId::Hedge, t, Some(ex_ms));
+    }
+    eng.ll.borrow_mut().estimator.stats.leader = Some(VenueId::Entropy);
+    // Leader (Entropy) jumps +10 bps; follower (Hedge) stays at 100.00 then catches up.
+    let t_imp = t0 + 11.0;
+    set_book(&e.book, 100.095, 100.105);
+    eng.ll_on_book_stamp(VenueId::Entropy, t_imp, Some((t_imp * 1000.0) as i64));
+    eng.ll_on_book_stamp(VenueId::Hedge, t_imp, Some((t_imp * 1000.0) as i64));
+    for step in 1..=8 {
+        let t = t_imp + step as f64 * 0.25;
+        if step == 3 {
+            set_book(&h.book, 100.095, 100.105);
+        }
+        eng.ll_on_book_stamp(VenueId::Entropy, t, Some((t * 1000.0) as i64));
+        eng.ll_on_book_stamp(VenueId::Hedge, t, Some((t * 1000.0) as i64));
+    }
+    clock::reset_clock();
+
+    let csv = std::fs::read_to_string(&paths.ll_events_csv).expect("ll-events csv written");
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(lines.len(), 2, "expected header + 1 settled probe row:\n{csv}");
+    assert_eq!(lines[0], EVENT_HEADER);
+    assert_eq!(lines[1].split(',').count(), 14, "row: {}", lines[1]);
+    let _ = std::fs::remove_dir_all(&dir);
 }

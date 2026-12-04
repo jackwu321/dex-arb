@@ -38,9 +38,16 @@ impl Engine {
             BookSample::from_book(&b, recv_ts, ex_ts_ms)
         };
         let Some(sample) = sample else { return };
-        let mut ll = self.ll.borrow_mut();
-        ll.estimator.on_book(venue, sample, &cfg.lead_lag);
-        ll.last_book_ts = recv_ts;
+        let settled = {
+            let mut ll = self.ll.borrow_mut();
+            let settled = ll.estimator.on_book(venue, sample, &cfg.lead_lag);
+            ll.last_book_ts = recv_ts;
+            settled
+        };
+        drop(cfg);
+        for row in &settled {
+            state::append_event(&self.paths.ll_events_csv, row);
+        }
     }
 
     /// Convenience wrapper when no exchange timestamp is supplied (tests / legacy callers).
